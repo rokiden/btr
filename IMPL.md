@@ -1,6 +1,6 @@
 # Implementation Notes
 
-Implementation has not started. Append notes here as each `PLAN.md` step is implemented, independently reviewed, and committed. The user instructed us to skip user review and commit after each step; this supersedes the earlier review gate. Do not edit `PLAN.md` after Step 1 starts.
+Implementation is in progress. Append notes here as each `PLAN.md` step is implemented, independently reviewed, and committed. The user instructed us to skip user review and commit after each step; this supersedes the earlier review gate. Do not edit `PLAN.md` after Step 1 starts.
 
 ## Baseline
 
@@ -32,3 +32,15 @@ For each step, append:
 - Review: initial commit-tree simulation failed because the index held old inspector files; resolved by committing current worktree versions of all `go/` files. Reviewer also requested exact fork revision and Go version in setup docs; added both and chained verification/test commands. Reviewer approved the intended tree; no blocking findings remain.
 - The fork contains changes beyond upstream v1.66.2 (current expected checkout is `v1.66.2-9`); integration is intentionally against that modified revision.
 - User review: skipped per the user's explicit instruction. Implementation commit: `c73648d` (`build(go): wire prototype to local anacrolix fork`).
+
+## Step 2 — Configuration and process lifecycle
+
+- Implementer: `coder` agent `01a2a4e2-fa88-7128-8610-f2020fe38ef1`, with follow-up fixes by `coder` agent `01a2a6c3-f086-7128-8610-f208daf5d9ed`.
+- Reviewer: independent `coder` agent session `01a2a6c7-22b9-7128-8610-f20a89421934`; final review approved with no blockers.
+- User decisions applied: `-listen` and `-api-listen` are required explicit IP:port values; lease defaults to 5m with no maximum. API bind must be set to the host's WireGuard IP; code rejects unspecified addresses but does not introspect interface membership. Explicit `0.0.0.0:port` is allowed for the BitTorrent listener. Metrics remain loopback-only by config.
+- Defaults: 256 MiB buffer, 8 active torrents, 25 MiB/s global download, 50 MiB/s global upload, 5-second handshake timeout, 5-minute lease, and metrics `127.0.0.1:9100`. Rate limits, API, and metrics endpoint remain configuration-only until their later plan steps.
+- Changes: added `go/config.go`, `go/app.go`, `go/lifecycle.go` and their unit tests; refactored `go/main.go` to parse/validate config and run with signal-aware cleanup; added a temp-build/forwarding wrapper in `go/run.sh` and `go/run_script_test.go`; updated `go/README.md` for required bind flags and wrapper cleanup. Validation rejects malformed/empty addresses, ports outside 1–65535, unspecified API addresses, non-loopback metrics, exact endpoint duplicates, empty/match-all master CIDRs, and non-positive limits/durations. It rejects IPv4-mapped `::ffff:0:0/96` catch-all CIDRs; combined ranges that together cover all IPv4 are not detected.
+- Lifecycle closes client, listener, and storage in reverse acquisition order; concurrent `Close` calls are serialized. The shared lifecycle helper can gracefully shut down HTTP servers when Steps 5 and 12 add them. SIGHUP, SIGINT, and SIGTERM trigger graceful app shutdown and the wrapper forwards those signals.
+- Tests passed from `go/`: `shellcheck run.sh`, `bash -n run.sh`, `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, `go test -race -count=1 ./...`, and `go test -count=2 -run RunScript ./...`. Tests check config defaults/invalid values, validation, lifecycle order/idempotence/concurrency, startup failure cleanup, wrapper signal forwarding/exit codes, and temporary directory cleanup.
+- Review findings fixed: wrapper no longer leaves the relay running after SIGINT/TERM/HUP; signal test failures cannot orphan processes; tests assert build and storage temp dirs are removed; the IPv4-mapped all-IPv4 allowlist bypass is rejected; README describes explicit addresses and notes the metrics endpoint is added later. Nonblocking residuals: strict IP-literal validation rejects hostnames and port 0; match-all detection does not detect unions of multiple CIDRs; the API IP is not verified against a named WireGuard interface; wrapper cannot trap signals ignored at process start.
+- User review: skipped per explicit instruction. Implementation commit: `f87917a` (`feat(go): add configuration and graceful lifecycle`).

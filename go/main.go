@@ -237,36 +237,9 @@ func parseCIDRs(value string) ([]*net.IPNet, error) {
 	return networks, nil
 }
 
-func main() {
-	listenAddr := flag.String("listen", "127.0.0.1:6881", "TCP address to listen on")
-	allowed := flag.String("allow", "127.0.0.1/32,::1/128", "comma-separated master peer CIDRs allowed to register hashes")
-	maxTorrents := flag.Int("max-torrents", 8, "maximum distinct hashes registered from incoming peers")
-	handshakeTTL := flag.Duration("handshake-timeout", 5*time.Second, "maximum time to inspect an incoming handshake")
-	clientDebug := flag.Bool("debug", false, "enable anacrolix debug logs")
-	wireDebug := flag.Bool("wire-debug", false, "log each peer-wire message without payload contents")
-	flag.Parse()
-
-	if *maxTorrents < 1 {
-		log.Fatal("-max-torrents must be at least 1")
-	}
-	if *handshakeTTL <= 0 {
-		log.Fatal("-handshake-timeout must be positive")
-	}
-	allowedPeers, err := parseCIDRs(*allowed)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	listener, err := net.Listen("tcp", *listenAddr)
-	if err != nil {
-		log.Fatal(err)
-	}
-	dataDir, err := os.MkdirTemp("", "btr-go-peer-")
-	if err != nil {
-		listener.Close()
-		log.Fatal(err)
-	}
-
+// newClientConfig returns the torrent client configuration for the prototype. Upload, download,
+// and discovery stay disabled; the per-torrent registration path controls data transfer.
+func newClientConfig(dataDir string, clientDebug, wireDebug bool) *torrent.ClientConfig {
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = dataDir
 	cfg.AcceptPeerConnections = true
@@ -281,7 +254,7 @@ func main() {
 	cfg.DisableWebtorrent = true
 	cfg.DisablePEX = true
 	cfg.DisableAcceptRateLimiting = false
-	cfg.Debug = *clientDebug
+	cfg.Debug = clientDebug
 	cfg.Callbacks.CompletedHandshake = func(pc *torrent.PeerConn, infoHash torrent.InfoHash) {
 		log.Printf("BitTorrent handshake complete: remote=%s hash=%x peer_id=%x reserved=%x network=%s",
 			pc.RemoteAddr, infoHash, pc.PeerID[:], pc.PeerExtensionBytes[:], pc.Network)
@@ -298,7 +271,7 @@ func main() {
 		log.Printf("peer connection closed: %s", peerDescription(pc))
 	}
 	cfg.Callbacks.ReadMessage = func(pc *torrent.PeerConn, msg *pp.Message) {
-		if !*wireDebug {
+		if !wireDebug {
 			return
 		}
 		if msg.Type == pp.Bitfield {
@@ -347,38 +320,28 @@ func main() {
 			len(msg.Piece)+len(msg.ExtendedPayload))
 	}
 
-	client, err := torrent.NewClient(cfg)
+	return cfg
+}
+
+func main() {
+	cfg, err := ParseConfig(os.Args[1:], os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	var parseErr flagParseError
+	if errors.As(err, &parseErr) {
+		os.Exit(2) // the flag package has already printed the error and usage
+	}
 	if err != nil {
-		listener.Close()
-		os.RemoveAll(dataDir)
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "btr-go-peer: invalid configuration: %v\n", err)
+		os.Exit(2)
 	}
 
-	incoming := &registeringListener{
-		Listener:     listener,
-		client:       client,
-		allowedPeers: allowedPeers,
-		maxTorrents:  *maxTorrents,
-		handshakeTTL: *handshakeTTL,
-		known:        make(map[metainfo.Hash]struct{}),
-	}
-	client.AddListener(incoming)
-
-	log.Printf("listening on %s; only %s may register hashes; piece upload/download and discovery are disabled",
-		listener.Addr(), *allowed)
-	log.Printf("plaintext peer handshakes are inspected and replayed into anacrolix; known-hash MSE connections are delegated to it")
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	<-ctx.Done()
-
-	for _, err := range client.Close() {
-		log.Printf("client shutdown: %v", err)
-	}
-	if err := incoming.Close(); err != nil {
-		log.Printf("listener shutdown: %v", err)
-	}
-	if err := os.RemoveAll(dataDir); err != nil {
-		log.Printf("temporary storage cleanup: %v", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	err = run(ctx, cfg, "")
+	stop()
+	if err != nil {
+		log.Printf("exiting: %v", err)
+		os.Exit(1)
 	}
 }

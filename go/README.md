@@ -23,17 +23,15 @@ The `require` line keeps the upstream version `v1.66.2` as the fork's base versi
 
 ## Run
 
-Default is loopback-only:
-
-```sh
-./run.sh
-```
+`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all interfaces are intended. Metrics are configured for `127.0.0.1:9100` by default; the endpoint is added in a later implementation step.
 
 For the current host-network test, the host has `10.89.0.1` on the same network as qBittorrent (`10.89.0.209`). Bind only that interface and allow qBittorrent's source IP:
 
 ```sh
-./run.sh -listen 10.89.0.1:51413 -allow 10.89.0.209/32 -debug -wire-debug
+./run.sh -listen 10.89.0.1:51413 -api-listen 10.89.0.1:51414 -allow 10.89.0.209/32 -debug -wire-debug
 ```
+
+`run.sh` builds the relay into a temporary directory under `BTR_TMP_ROOT` (default `/tmp`) and removes it on exit. SIGINT, SIGTERM, and SIGHUP sent to `run.sh` are forwarded to the relay for a clean shutdown.
 
 Then use qBittorrent's **Add peers** on a torrent it already knows, targeting the listener address. The received handshake registers its hash and is replayed to anacrolix. Restrict the port with a firewall to the master peer as well; the CIDR allowlist is not a replacement for firewalling.
 
