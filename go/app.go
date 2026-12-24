@@ -30,6 +30,9 @@ type app struct {
 	apiListener net.Listener
 	apiErr      <-chan error
 	lifecycle   *lifecycle
+	// availability holds each connected master's pieces. Its callbacks are installed in the client
+	// configuration. It closes before the client, which waits for connections that may be waiting on it.
+	availability *availabilityTracker
 
 	// The global peer-data limiters, shared by every peer connection. They hold no resources to release.
 	downloadLimiter *rate.Limiter
@@ -100,11 +103,21 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		return fail(fmt.Errorf("configure global rate limits: %w", err))
 	}
 	attachHandshakeRelease(clientCfg, slots)
+	// The tracker's callbacks are installed before the client exists. A callback may wait for queue room, so the
+	// tracker is registered after the client: it closes first and wakes those callbacks before the client's Close
+	// waits for its connections.
+	availability := newAvailabilityTracker()
+	availability.install(clientCfg)
 	client, err := newRelayClient(clientCfg)
 	if err != nil {
+		availability.Close()
 		return fail(fmt.Errorf("create torrent client: %w", err))
 	}
 	life.add("torrent client", func() error { return errors.Join(client.Close()...) })
+	life.add("master availability", func() error {
+		availability.Close()
+		return nil
+	})
 
 	// Registered after the client so it closes before the client: its sessions are dropped while the
 	// client is still open.
@@ -156,6 +169,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		apiListener:     apiListener,
 		apiErr:          apiErr,
 		lifecycle:       life,
+		availability:    availability,
 		downloadLimiter: downloadLimiter,
 		uploadLimiter:   uploadLimiter,
 	}, nil

@@ -136,7 +136,7 @@ curl -sS -X PUT -H 'Content-Type: application/json' \
   http://10.89.0.1:51414/torrents/$H
 ```
 
-Connection lifecycle, peer IDs, reserved bits, extension-handshake capabilities, registration, and close events are logged by default. With `-wire-debug`, BITFIELD messages include the piece count, have/missing ranges, and normalized bitmap hex. If metadata has not arrived yet, the raw bitmap is logged first and the piece-aware summary is logged once metadata becomes available. Other peer-wire messages log their type and sizes without payload contents. `-debug` enables anacrolix's internal debug output, which may include torrent names or metadata-derived text.
+Connection lifecycle, peer IDs, reserved bits, extension-handshake capabilities, registration, and close events are logged by default. With `-wire-debug`, BITFIELD messages log the decoded wire bits: their count, set-bit count, set ranges, and bitmap hex. The piece count is not logged, because a callback cannot read it, and bits past the piece count are spare. Other peer-wire messages log their type and sizes without payload contents. `-debug` enables anacrolix's internal debug output, which may include torrent names or metadata-derived text.
 
 Run checks from this directory:
 

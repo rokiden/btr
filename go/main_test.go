@@ -122,17 +122,14 @@ func TestDroppedHashIsRejectedAfterDrop(t *testing.T) {
 
 func TestSummarizeBitfield(t *testing.T) {
 	summary := summarizeBitfield([]bool{true, true, false, true, false, false, true, false, true})
-	if summary.pieces != 9 || summary.have != 5 {
-		t.Fatalf("piece counts = %d total, %d have; want 9 total, 5 have", summary.pieces, summary.have)
+	if summary.decodedBits != 9 || summary.setBits != 5 {
+		t.Fatalf("decoded %d bits, %d set; want 9 decoded, 5 set", summary.decodedBits, summary.setBits)
 	}
 	if summary.bitmapHex != "d280" {
 		t.Fatalf("bitmap hex = %q, want d280", summary.bitmapHex)
 	}
 	if summary.haveRanges != "0-1,3,6,8" {
 		t.Fatalf("have ranges = %q, want 0-1,3,6,8", summary.haveRanges)
-	}
-	if summary.missingRanges != "2,4-5,7" {
-		t.Fatalf("missing ranges = %q, want 2,4-5,7", summary.missingRanges)
 	}
 }
 

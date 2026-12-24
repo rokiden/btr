@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/anacrolix/torrent"
 	pp "github.com/anacrolix/torrent/peer_protocol"
@@ -28,29 +27,29 @@ const (
 	peerIDEnd     = 68
 )
 
+// bitfieldSummary describes the decoded bits of a BITFIELD. The bits are the wire bits, which may include spare
+// bits past the torrent's piece count. The count is not known in a callback, so it is not reported.
 type bitfieldSummary struct {
-	pieces        int
-	have          int
-	bitmapHex     string
-	haveRanges    string
-	missingRanges string
+	decodedBits int
+	setBits     int
+	bitmapHex   string
+	haveRanges  string
 }
 
 func summarizeBitfield(bits []bool) bitfieldSummary {
 	packed := make([]byte, (len(bits)+7)/8)
-	have := 0
+	set := 0
 	for i, hasPiece := range bits {
 		if hasPiece {
-			have++
+			set++
 			packed[i/8] |= byte(1 << (7 - uint(i%8)))
 		}
 	}
 	return bitfieldSummary{
-		pieces:        len(bits),
-		have:          have,
-		bitmapHex:     hex.EncodeToString(packed),
-		haveRanges:    formatPieceRanges(bits, true),
-		missingRanges: formatPieceRanges(bits, false),
+		decodedBits: len(bits),
+		setBits:     set,
+		bitmapHex:   hex.EncodeToString(packed),
+		haveRanges:  formatPieceRanges(bits, true),
 	}
 }
 
@@ -81,25 +80,23 @@ func formatPieceRanges(bits []bool, have bool) string {
 	return strings.Join(ranges, ",")
 }
 
-func logPeerBitfield(description string, bits []bool, decodedBits int) {
+// logPeerBitfield logs a BITFIELD's decoded wire bits. It does not claim a piece count.
+func logPeerBitfield(description string, bits []bool) {
 	summary := summarizeBitfield(bits)
-	log.Printf("peer bitfield: %s pieces=%d decoded_bits=%d have=%d missing=%d have_ranges=%s missing_ranges=%s bitmap_hex=%s",
-		description, summary.pieces, decodedBits, summary.have,
-		summary.pieces-summary.have, summary.haveRanges, summary.missingRanges, summary.bitmapHex)
+	log.Printf("peer bitfield: %s decoded_bits=%d set_bits=%d have_ranges=%s bitmap_hex=%s",
+		description, summary.decodedBits, summary.setBits, summary.haveRanges, summary.bitmapHex)
 }
 
+// peerDescription describes a connection from its own fields. It is called from callbacks, which may hold library
+// locks, so it must not call methods on the connection's torrent. The info hash is therefore not included; the
+// CompletedHandshake line logs it.
 func peerDescription(pc *torrent.PeerConn) string {
-	infoHash := "unknown"
-	if tor := pc.Torrent(); tor != nil {
-		infoHash = fmt.Sprintf("%x", tor.InfoHash())
-	}
 	class := pc.PeerClass()
 	if class == "" {
 		class = "unassigned"
 	}
-	return fmt.Sprintf("remote=%s hash=%s peer_id=%x client=%v network=%s class=%s source=%s",
+	return fmt.Sprintf("remote=%s peer_id=%x client=%v network=%s class=%s source=%s",
 		pc.RemoteAddr,
-		infoHash,
 		pc.PeerID[:],
 		pc.PeerClientName.Load(),
 		pc.Network,
@@ -176,49 +173,14 @@ func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebu
 	cfg.Callbacks.PeerConnClosed = func(pc *torrent.PeerConn) {
 		log.Printf("peer connection closed: %s", peerDescription(pc))
 	}
+	// Runs before the library applies msg, possibly while it holds library locks. It reads only the message and the
+	// connection's own fields.
 	cfg.Callbacks.ReadMessage = func(pc *torrent.PeerConn, msg *pp.Message) {
 		if !wireDebug {
 			return
 		}
 		if msg.Type == pp.Bitfield {
-			bits := append([]bool(nil), msg.Bitfield...)
-			decodedBits := len(bits)
-			description := peerDescription(pc)
-			tor := pc.Torrent()
-			if tor != nil {
-				if count := int(tor.NumPieces()); count > 0 {
-					if count > len(bits) {
-						log.Printf("peer bitfield length mismatch: %s pieces=%d decoded_bits=%d", description, count, decodedBits)
-						return
-					}
-					logPeerBitfield(description, bits[:count], decodedBits)
-					return
-				}
-			}
-
-			raw := summarizeBitfield(bits)
-			log.Printf("peer bitfield awaiting metadata: %s decoded_bits=%d bitmap_hex=%s",
-				description, decodedBits, raw.bitmapHex)
-			if tor != nil {
-				go func(tor *torrent.Torrent, description string, bits []bool, decodedBits int) {
-					timer := time.NewTimer(30 * time.Second)
-					defer timer.Stop()
-					select {
-					case <-tor.GotInfo():
-						count := int(tor.NumPieces())
-						if count <= 0 {
-							return
-						}
-						if count > len(bits) {
-							log.Printf("peer bitfield length mismatch: %s pieces=%d decoded_bits=%d", description, count, decodedBits)
-							return
-						}
-						logPeerBitfield(description, bits[:count], decodedBits)
-					case <-timer.C:
-						log.Printf("peer bitfield metadata timeout: %s decoded_bits=%d", description, decodedBits)
-					}
-				}(tor, description, bits, decodedBits)
-			}
+			logPeerBitfield(peerDescription(pc), msg.Bitfield)
 			return
 		}
 		log.Printf("peer-wire message: %s type=%s keepalive=%t index=%d begin=%d length=%d payload_bytes=%d",
