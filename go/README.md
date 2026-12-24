@@ -92,7 +92,11 @@ A rejected request changes nothing: it creates no session, does not change track
 - A repeated `PUT` with the same or a different body is safe. It returns `200`, keeps the session, its torrent, its buffered pieces, and its peer connections, replaces the tracker list, and sets the lease to now plus the request's `lease_seconds`.
 - Renew by repeating the `PUT` before `lease_expires_at`. Schedule renewals from that deadline with margin, because it is the VPS clock.
 - Concurrent `PUT`s for the same hash are serialized: exactly one creates the session (`201`) and the others update it (`200`). Each response reports the state its own request produced.
-- Stopping a relay is done by stopping renewals. Lease expiry (teardown when a lease lapses) is implemented in PLAN.md Step 6; until then sessions remain until the process exits or they are dropped internally.
+- Lease expiry: a session expires when the clock reaches `lease_expires_at`. A `PUT` that arrives strictly before the deadline renews the session. A `PUT` at or after it finds the session expired and creates a new one (`201`). Expiry drops the torrent, closes its peer connections, returns its unpinned buffer pieces to the pool, and asks the torrent library to send each tracker a `stopped` announce. A piece that an upload still holds is freed when that upload ends.
+  - The `stopped` announce is best-effort, not guaranteed. The library sends it asynchronously after the drop, and only if an announce to that tracker succeeded earlier and the most recent announce did not fail. The stop request itself may fail, and it is lost if the process exits first.
+  - A new session for the same hash can race it. The library keys announce state by info hash and tracker URL, not by info hash alone, so a `PUT` right after expiry may take over the pending `stopped` for the new session's announces, and the tracker may then see no `stopped` for the old session.
+  - Trackers are disabled in this build until PLAN.md Step 8, so no tracker announces happen yet.
+- Stopping a relay is done by stopping renewals; there is no `DELETE`. The session ends at its deadline.
 
 ### Controller ordering (required)
 

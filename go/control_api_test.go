@@ -26,26 +26,18 @@ const (
 	jsonContentType     = "application/json"
 )
 
-// testClock is the registry lease clock. Tests advance it by assignment, never concurrently.
-type testClock struct {
-	now time.Time
-}
-
-func (c *testClock) Now() time.Time { return c.now }
-
 type controlFixture struct {
 	registry *torrentRegistry
 	buffer   *pieceBuffer
 	srv      *http.Server
-	clock    *testClock
+	clock    *fakeClock
 }
 
-// newControlFixture serves the control API over a registry with a fake clock. allow is a CIDR list.
+// newControlFixture serves the control API over a registry on a fake clock. allow is a CIDR list.
 func newControlFixture(t *testing.T, blocks, maxTorrents int, allow string) *controlFixture {
 	t.Helper()
-	f := newRegistryFixture(t, blocks, maxTorrents)
-	clock := &testClock{now: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)}
-	f.registry.now = clock.Now
+	clock := newFakeClock()
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), blocks, maxTorrents, clock)
 	allowed, err := parseCIDRs(allow)
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +159,7 @@ func TestControlCreateThenRetryAndRenewKeepSession(t *testing.T) {
 	before := f.buffer.Stats()
 
 	// A retry after a lost response is a successful no-op apart from renewing the lease.
-	f.clock.now = f.clock.now.Add(time.Minute)
+	f.clock.Advance(time.Minute)
 	rec = f.put(t, hashHex(h), testMasterBody)
 	requireStatus(t, rec, http.StatusOK)
 	resp = decodeUpsertResponse(t, rec)
@@ -179,7 +171,7 @@ func TestControlCreateThenRetryAndRenewKeepSession(t *testing.T) {
 	}
 
 	// A renewal may request a different lease; the new request's duration is what is granted.
-	f.clock.now = f.clock.now.Add(time.Minute)
+	f.clock.Advance(time.Minute)
 	rec = f.do(t, http.MethodPut, torrentsPathPrefix+hashHex(h),
 		`{"trackers":[["https://a.example/announce"],["udp://b.example:6969"]],"lease_seconds":600}`, testMasterRemote)
 	requireStatus(t, rec, http.StatusOK)
@@ -359,7 +351,7 @@ func TestControlInvalidUpdateLeavesSessionUnchanged(t *testing.T) {
 	s := mustLookup(t, f.registry, h)
 	lease := sessionLease(s)
 
-	f.clock.now = f.clock.now.Add(time.Minute)
+	f.clock.Advance(time.Minute)
 	for _, body := range []string{
 		`{"trackers":["https://bad.example/announce"],"lease_seconds":60}`,
 		`{"trackers":[["ftp://bad.example/x"]],"lease_seconds":60}`,

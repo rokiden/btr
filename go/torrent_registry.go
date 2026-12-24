@@ -24,6 +24,12 @@ var (
 // info hash, starts without metadata, and stores its pieces in the shared piece buffer through a
 // retained handle. Peer handshakes may only look sessions up; they never create them.
 //
+// Leases are enforced by the registry. A session expires once now is at or after its leaseExpires.
+// Every entry point expires due sessions under mu before it reads or changes session state, so renewal
+// and expiry are serialized: a renewal that takes mu before the deadline keeps the session, and one that
+// takes mu at or after it finds the session gone. A single timer, armed for the earliest deadline,
+// tears down sessions that no call touches. The registry starts no goroutine of its own.
+//
 // Lock order: the registry mutex is taken before the torrent client's lock. Callbacks never take the
 // registry mutex while holding the client's lock.
 type torrentRegistry struct {
@@ -31,10 +37,12 @@ type torrentRegistry struct {
 	client      *torrent.Client
 	buffer      *pieceBuffer
 	maxTorrents int
-	// now is the lease clock. It is time.Now outside tests.
-	now      func() time.Time
+	// clock supplies the lease time and the expiry timer. It is systemClock outside tests.
+	clock    leaseClock
 	sessions map[metainfo.Hash]*torrentSession
-	closed   bool
+	// expiry is the armed timer for the earliest deadline, or nil when no session has a deadline.
+	expiry leaseTimer
+	closed bool
 }
 
 // registration is the session state that one successful Register call produced. It is captured under
@@ -57,13 +65,13 @@ type torrentSession struct {
 	leaseExpires time.Time
 }
 
-// newTorrentRegistry returns a registry that holds at most maxTorrents sessions.
+// newTorrentRegistry returns a registry that holds at most maxTorrents sessions, on the system clock.
 func newTorrentRegistry(client *torrent.Client, buffer *pieceBuffer, maxTorrents int) *torrentRegistry {
 	return &torrentRegistry{
 		client:      client,
 		buffer:      buffer,
 		maxTorrents: maxTorrents,
-		now:         time.Now,
+		clock:       systemClock{},
 		sessions:    make(map[metainfo.Hash]*torrentSession),
 	}
 }
@@ -71,8 +79,9 @@ func newTorrentRegistry(client *torrent.Client, buffer *pieceBuffer, maxTorrents
 // Register creates a metadata-less session for infoHash, or updates the existing session. Trackers form
 // the complete list: each call replaces the previous list, and an empty list removes all trackers. Every
 // successful call grants a lease of lease from now, renewing the deadline of an existing session. An
-// update keeps the session, its torrent, its storage handle, and its pieces. The returned registration
-// is the state this call left behind, captured under the registry mutex.
+// update keeps the session, its torrent, its storage handle, and its pieces. A session whose deadline has
+// passed is expired first, so the call then creates a new session. The returned registration is the state
+// this call left behind, captured under the registry mutex.
 func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string, lease time.Duration) (*torrentSession, registration, error) {
 	// The zero hash is not a valid torrent. The client panics on it, so reject it before any
 	// resource is acquired.
@@ -92,10 +101,12 @@ func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string, 
 	if r.closed {
 		return nil, registration{}, errRegistryClosed
 	}
+	now := r.syncLocked()
 	if existing, ok := r.sessions[infoHash]; ok {
 		existing.torrent.ModifyTrackers(trackers)
 		existing.trackers = trackers
-		existing.leaseExpires = r.now().Add(lease)
+		existing.leaseExpires = now.Add(lease)
+		r.armLocked(now)
 		return existing, existing.registrationLocked(false, lease), nil
 	}
 	if len(r.sessions) >= r.maxTorrents {
@@ -131,18 +142,20 @@ func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string, 
 		torrent:      t,
 		storage:      handle,
 		trackers:     trackers,
-		leaseExpires: r.now().Add(lease),
+		leaseExpires: now.Add(lease),
 	}
 	r.sessions[infoHash] = s
+	r.armLocked(now)
 	go r.watchMetadata(s)
 	log.Printf("torrent session registered: hash=%x active=%d/%d lease=%s", infoHash, len(r.sessions), r.maxTorrents, lease)
 	return s, s.registrationLocked(true, lease), nil
 }
 
-// Lookup returns the session for infoHash, if one is registered.
+// Lookup returns the session for infoHash, if one is registered and its lease has not ended.
 func (r *torrentRegistry) Lookup(infoHash metainfo.Hash) (*torrentSession, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.syncLocked()
 	s, ok := r.sessions[infoHash]
 	return s, ok
 }
@@ -153,10 +166,11 @@ func (r *torrentRegistry) Contains(infoHash metainfo.Hash) bool {
 	return ok
 }
 
-// Len returns the number of registered sessions.
+// Len returns the number of sessions whose leases have not ended.
 func (r *torrentRegistry) Len() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.syncLocked()
 	return len(r.sessions)
 }
 
@@ -165,15 +179,18 @@ func (r *torrentRegistry) Len() int {
 func (r *torrentRegistry) Drop(infoHash metainfo.Hash) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := r.syncLocked()
 	s, ok := r.sessions[infoHash]
 	if !ok {
 		return false
 	}
 	r.removeLocked(s)
+	r.armLocked(now)
 	return true
 }
 
-// Close drops every session and rejects later registrations. It is idempotent.
+// Close drops every session, stops the expiry timer, and rejects later registrations. It is idempotent.
+// A timer callback that is already running finds the registry closed and does nothing.
 func (r *torrentRegistry) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -184,7 +201,69 @@ func (r *torrentRegistry) Close() error {
 	for _, s := range r.sessions {
 		r.removeLocked(s)
 	}
+	r.armLocked(r.clock.Now())
 	return nil
+}
+
+// syncLocked expires every session whose deadline has passed and returns the current time. Every
+// entry point calls it under the registry mutex before it reads or changes session state. The caller
+// holds the mutex.
+func (r *torrentRegistry) syncLocked() time.Time {
+	now := r.clock.Now()
+	if r.expireDueLocked(now) > 0 {
+		r.armLocked(now)
+	}
+	return now
+}
+
+// expireDueLocked tears down every session whose deadline is at or before now, and returns how many it
+// removed. A session at its exact deadline has expired: renewal wins only strictly before it. The caller
+// holds the mutex and re-arms the expiry timer if the count is positive.
+func (r *torrentRegistry) expireDueLocked(now time.Time) int {
+	expired := 0
+	for _, s := range r.sessions {
+		if now.Before(s.leaseExpires) {
+			continue
+		}
+		log.Printf("torrent session lease expired: hash=%x deadline=%s",
+			s.infoHash, s.leaseExpires.UTC().Format(time.RFC3339Nano))
+		r.removeLocked(s)
+		expired++
+	}
+	return expired
+}
+
+// armLocked replaces the expiry timer with one for the earliest remaining deadline. It stops the timer
+// when no session has a deadline or the registry is closed. The caller holds the mutex.
+func (r *torrentRegistry) armLocked(now time.Time) {
+	if r.expiry != nil {
+		r.expiry.Stop()
+		r.expiry = nil
+	}
+	if r.closed || len(r.sessions) == 0 {
+		return
+	}
+	var next time.Time
+	for _, s := range r.sessions {
+		if next.IsZero() || s.leaseExpires.Before(next) {
+			next = s.leaseExpires
+		}
+	}
+	r.expiry = r.clock.AfterFunc(next.Sub(now), r.onExpiryTimer)
+}
+
+// onExpiryTimer is the expiry timer's callback. It tears down the sessions that are due and re-arms
+// for the next deadline. A callback from a timer that was replaced after it fired is harmless: it
+// makes the same decisions under the same lock.
+func (r *torrentRegistry) onExpiryTimer() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	now := r.clock.Now()
+	r.expireDueLocked(now)
+	r.armLocked(now)
 }
 
 // Trackers returns a copy of the session's current tracker list.
@@ -205,9 +284,12 @@ func (s *torrentSession) registrationLocked(created bool, lease time.Duration) r
 	}
 }
 
-// removeLocked unlinks s and drops its torrent. The torrent's own close also closes the storage
-// handle; closing it here as well covers sessions whose storage was never opened, such as torrents
-// that never received metadata. Both calls are idempotent. The caller holds the registry mutex.
+// removeLocked unlinks s and tears it down. torrent.Drop closes the torrent's peer connections, stops
+// further piece requests, and, when trackers are enabled, sends the tracker a stopped announce. It
+// also closes the storage handle, which returns the session's unpinned pieces to the pool. Pinned
+// pieces stay until their last reader closes. The storage close is repeated here because a torrent
+// that never received metadata may not have opened its storage. Both calls are idempotent. The caller
+// holds the registry mutex and re-arms the expiry timer.
 func (r *torrentRegistry) removeLocked(s *torrentSession) {
 	delete(r.sessions, s.infoHash)
 	s.torrent.Drop()
@@ -234,10 +316,12 @@ func (r *torrentRegistry) enforcePieceLength(s *torrentSession) bool {
 	log.Printf("torrent %x rejected: piece length %d exceeds buffer capacity %d", s.infoHash, info.PieceLength, r.buffer.capacityBytes)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := r.syncLocked()
 	if r.sessions[s.infoHash] != s {
 		return false
 	}
 	r.removeLocked(s)
+	r.armLocked(now)
 	return true
 }
 

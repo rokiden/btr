@@ -33,15 +33,24 @@ type registryFixture struct {
 	client   *torrent.Client
 }
 
-// newRegistryFixture builds a registry over a buffer of the given number of blocks.
+// newRegistryFixture builds a registry over a buffer of the given number of blocks, on the system clock
+// and with trackers disabled, as in production.
 func newRegistryFixture(t *testing.T, blocks, maxTorrents int) *registryFixture {
 	t.Helper()
+	return newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), blocks, maxTorrents, systemClock{})
+}
+
+// newRegistryFixtureWith builds a registry over a client made from cfg and a buffer of the given number
+// of blocks. The registry's lease clock is clock.
+func newRegistryFixtureWith(t *testing.T, cfg *torrent.ClientConfig, blocks, maxTorrents int, clock leaseClock) *registryFixture {
+	t.Helper()
 	buffer := newTestPieceBuffer(t, blocks)
-	client, err := torrent.NewClient(newClientConfig(t.TempDir(), false, false))
+	client, err := torrent.NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	registry := newTorrentRegistry(client, buffer, maxTorrents)
+	registry.clock = clock
 	t.Cleanup(func() {
 		registry.Close()
 		client.Close()
@@ -440,17 +449,18 @@ func TestMetadataLessSessionIsDroppedByRegistryClose(t *testing.T) {
 // the requested duration, that a renewal may change the duration, and that a non-positive lease is
 // rejected before any session is created.
 func TestRegisterGrantsAndRenewsLeaseFromRequest(t *testing.T) {
-	f := newRegistryFixture(t, 4, 2)
-	now := time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)
-	f.registry.now = func() time.Time { return now }
+	clock := newFakeClock()
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
 	h := testInfoHash(0x95)
+	now := clock.Now()
 
 	s, reg, err := f.registry.Register(h, nil, time.Minute)
 	if err != nil || !reg.created || reg.lease != time.Minute || !reg.leaseExpires.Equal(now.Add(time.Minute)) {
 		t.Fatalf("create = %+v, err %v; want lease 1m expiring at %s", reg, err, now.Add(time.Minute))
 	}
 
-	now = now.Add(30 * time.Second)
+	clock.Advance(30 * time.Second)
+	now = clock.Now()
 	trackers := [][]string{{"https://renew.example/announce"}}
 	again, reg, err := f.registry.Register(h, trackers, 2*time.Hour)
 	if err != nil || reg.created || again != s {
