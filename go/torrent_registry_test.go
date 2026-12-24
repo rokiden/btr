@@ -37,7 +37,7 @@ type registryFixture struct {
 // and with trackers disabled, as in production.
 func newRegistryFixture(t *testing.T, blocks, maxTorrents int) *registryFixture {
 	t.Helper()
-	return newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), blocks, maxTorrents, systemClock{})
+	return newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), blocks, maxTorrents, systemClock{})
 }
 
 // newRegistryFixtureWith builds a registry over a client made from cfg and a buffer of the given number
@@ -450,7 +450,7 @@ func TestMetadataLessSessionIsDroppedByRegistryClose(t *testing.T) {
 // rejected before any session is created.
 func TestRegisterGrantsAndRenewsLeaseFromRequest(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	h := testInfoHash(0x95)
 	now := clock.Now()
 

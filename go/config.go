@@ -79,7 +79,7 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 	fs.StringVar(&cfg.MetricsListenAddr, "metrics-listen", cfg.MetricsListenAddr, "metrics address as IP:port; must be a loopback IP literal")
 	fs.StringVar(&allow, "allow", allow, "comma-separated master peer CIDRs (also the control API allowlist)")
 	fs.IntVar(&cfg.MaxActiveTorrents, "max-torrents", cfg.MaxActiveTorrents, "maximum active torrents")
-	fs.DurationVar(&cfg.HandshakeTimeout, "handshake-timeout", cfg.HandshakeTimeout, "maximum time to inspect an incoming handshake")
+	fs.DurationVar(&cfg.HandshakeTimeout, "handshake-timeout", cfg.HandshakeTimeout, "maximum time to inspect an incoming handshake; also the library handshake timeout")
 	fs.Int64Var(&cfg.MaxBufferBytes, "max-buffer-bytes", cfg.MaxBufferBytes, "hard cap on piece buffer bytes across all torrents")
 	fs.Int64Var(&cfg.GlobalDownloadBytesPerSec, "global-download-bytes-per-sec", cfg.GlobalDownloadBytesPerSec, "global peer download limit, shared by master and swarm peers")
 	fs.Int64Var(&cfg.GlobalUploadBytesPerSec, "global-upload-bytes-per-sec", cfg.GlobalUploadBytesPerSec, "global upload limit for piece data sent to masters")

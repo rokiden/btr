@@ -118,10 +118,10 @@ func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string, 
 		return nil, registration{}, err
 	}
 	t, isNew := r.client.AddTorrentOpt(torrent.AddTorrentOpts{
-		InfoHash:             infoHash,
-		Storage:              sessionStorage{handle: handle},
+		InfoHash: infoHash,
+		Storage:  sessionStorage{handle: handle},
+		// Uploads are governed by the peer class policy, so the torrent does not disable them.
 		DisallowDataDownload: true,
-		DisallowDataUpload:   true,
 	})
 	if !isNew {
 		// Only the registry creates torrents, so this means the client holds a torrent the registry

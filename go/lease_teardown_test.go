@@ -70,7 +70,7 @@ func TestExpiryStopsTrackerAnnounces(t *testing.T) {
 	tracker := newAnnounceRecorder(t)
 	clock := newFakeClock()
 	// Test-only config: trackers are enabled. The production config keeps DisableTrackers until Step 8.
-	cfg := newClientConfig(t.TempDir(), false, false)
+	cfg := newClientConfig(t.TempDir(), nil, false, false)
 	cfg.DisableTrackers = false
 	f := newRegistryFixtureWith(t, cfg, 4, 2, clock)
 	h := testInfoHash(0xc1)
@@ -98,6 +98,13 @@ func TestExpiryStopsTrackerAnnounces(t *testing.T) {
 // and uTP off, to act as the remote peer in connection tests.
 func newLoopbackPeerClient(t *testing.T) *torrent.Client {
 	t.Helper()
+	return newLoopbackPeerClientWith(t, nil)
+}
+
+// newLoopbackPeerClientWith is newLoopbackPeerClient with configure applied to the config before the client
+// is created, if configure is not nil.
+func newLoopbackPeerClientWith(t *testing.T, configure func(*torrent.ClientConfig)) *torrent.Client {
+	t.Helper()
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = t.TempDir()
 	cfg.NoDHT = true
@@ -109,6 +116,9 @@ func newLoopbackPeerClient(t *testing.T) *torrent.Client {
 	cfg.AlwaysWantConns = true
 	cfg.ListenHost = func(string) string { return loopbackHost }
 	cfg.ListenPort = 0
+	if configure != nil {
+		configure(cfg)
+	}
 	cl, err := torrent.NewClient(cfg)
 	if err != nil {
 		t.Fatalf("remote client: %v", err)
@@ -125,7 +135,7 @@ func TestExpiryClosesPeerConnections(t *testing.T) {
 	clock := newFakeClock()
 	// Test-only config: TCP listening is on, on loopback only. The production config keeps TCP disabled
 	// until Step 8.
-	cfg := newClientConfig(t.TempDir(), false, false)
+	cfg := newClientConfig(t.TempDir(), nil, false, false)
 	cfg.DisableTCP = false
 	cfg.DisableIPv6 = true
 	cfg.ListenHost = func(string) string { return loopbackHost }

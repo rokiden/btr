@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -16,7 +15,6 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent"
-	"github.com/anacrolix/torrent/metainfo"
 	pp "github.com/anacrolix/torrent/peer_protocol"
 )
 
@@ -29,94 +27,6 @@ const (
 	peerIDStart   = 48
 	peerIDEnd     = 68
 )
-
-type replayConn struct {
-	net.Conn
-	reader *bufio.Reader
-}
-
-func (c *replayConn) Read(p []byte) (int, error) {
-	return c.reader.Read(p)
-}
-
-// knownHashListener accepts peer connections from allowlisted addresses. A plaintext handshake is
-// replayed to anacrolix only if its info hash is already registered. It never creates a torrent.
-type knownHashListener struct {
-	net.Listener
-	registry     *torrentRegistry
-	allowedPeers []*net.IPNet
-	handshakeTTL time.Duration
-}
-
-func (l *knownHashListener) Accept() (net.Conn, error) {
-	for {
-		conn, err := l.Listener.Accept()
-		if err != nil {
-			return nil, err
-		}
-
-		remote := conn.RemoteAddr().String()
-		log.Printf("tcp accepted: remote=%s local=%s", remote, conn.LocalAddr())
-		if !l.peerAllowed(conn.RemoteAddr()) {
-			log.Printf("rejecting non-master peer %s", remote)
-			conn.Close()
-			continue
-		}
-		if err := conn.SetReadDeadline(time.Now().Add(l.handshakeTTL)); err != nil {
-			log.Printf("%s: set handshake deadline: %v", remote, err)
-			conn.Close()
-			continue
-		}
-
-		reader := bufio.NewReaderSize(conn, 4096)
-		first, err := reader.Peek(1)
-		if err != nil {
-			log.Printf("%s: read initial byte failed: %v", remote, err)
-			conn.Close()
-			continue
-		}
-		log.Printf("%s: initial peer byte=0x%02x", remote, first[0])
-
-		if first[0] == protocolLen {
-			handshake, err := reader.Peek(handshakeLen)
-			if err != nil {
-				log.Printf("%s: incomplete plaintext handshake: %v", remote, err)
-				conn.Close()
-				continue
-			}
-			if string(handshake[1:1+protocolLen]) != protocolName {
-				log.Printf("%s: invalid plaintext BitTorrent protocol name", remote)
-				conn.Close()
-				continue
-			}
-
-			var infoHash metainfo.Hash
-			copy(infoHash[:], handshake[infoHashStart:infoHashEnd])
-			if !l.registry.Contains(infoHash) {
-				log.Printf("%s: rejecting handshake for unregistered torrent %x", remote, infoHash)
-				conn.Close()
-				continue
-			}
-			log.Printf("plaintext handshake parsed: remote=%s info_hash=%x peer_id=%x reserved=%x",
-				remote,
-				infoHash,
-				handshake[peerIDStart:peerIDEnd],
-				handshake[20:28],
-			)
-		} else {
-			// With known torrent hashes, anacrolix can try the MSE handshake itself.
-			log.Printf("%s: non-plaintext first byte %02x; passing connection to torrent client", remote, first[0])
-		}
-
-		if err := conn.SetDeadline(time.Time{}); err != nil {
-			log.Printf("%s: clear handshake deadline failed: %v", remote, err)
-			conn.Close()
-			continue
-		}
-		log.Printf("handoff to anacrolix: remote=%s buffered=%d", remote, reader.Buffered())
-		return &replayConn{Conn: conn, reader: reader}, nil
-	}
-}
 
 type bitfieldSummary struct {
 	pieces        int
@@ -183,27 +93,19 @@ func peerDescription(pc *torrent.PeerConn) string {
 	if tor := pc.Torrent(); tor != nil {
 		infoHash = fmt.Sprintf("%x", tor.InfoHash())
 	}
-	return fmt.Sprintf("remote=%s hash=%s peer_id=%x client=%v network=%s source=%s",
+	class := pc.PeerClass()
+	if class == "" {
+		class = "unassigned"
+	}
+	return fmt.Sprintf("remote=%s hash=%s peer_id=%x client=%v network=%s class=%s source=%s",
 		pc.RemoteAddr,
 		infoHash,
 		pc.PeerID[:],
 		pc.PeerClientName.Load(),
 		pc.Network,
+		class,
 		pc.Discovery,
 	)
-}
-
-func (l *knownHashListener) peerAllowed(addr net.Addr) bool {
-	tcpAddr, ok := addr.(*net.TCPAddr)
-	if !ok {
-		return false
-	}
-	for _, network := range l.allowedPeers {
-		if network.Contains(tcpAddr.IP) {
-			return true
-		}
-	}
-	return false
 }
 
 func parseCIDRs(value string) ([]*net.IPNet, error) {
@@ -225,9 +127,11 @@ func parseCIDRs(value string) ([]*net.IPNet, error) {
 	return networks, nil
 }
 
-// newClientConfig returns the torrent client configuration for the prototype. Upload, download,
-// and discovery stay disabled; the per-torrent registration path controls data transfer.
-func newClientConfig(dataDir string, clientDebug, wireDebug bool) *torrent.ClientConfig {
+// newClientConfig returns the torrent client configuration. Peers are classified by masters (see
+// peer_class.go): masters may receive availability and piece uploads, and every other peer is swarm
+// and receives neither. Piece downloads stay disabled per torrent until Step 11. DHT, trackers, TCP,
+// and uTP stay disabled until Step 8.
+func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebug bool) *torrent.ClientConfig {
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = dataDir
 	cfg.AcceptPeerConnections = true
@@ -242,6 +146,11 @@ func newClientConfig(dataDir string, clientDebug, wireDebug bool) *torrent.Clien
 	cfg.DisableWebtorrent = true
 	cfg.DisablePEX = true
 	cfg.DisableAcceptRateLimiting = false
+	cfg.PeerClassRules = peerClassRules(masters)
+	cfg.PeerClassPolicies = peerClassPolicies()
+	// The relay never downloads (Step 11), so the fork's upload-ratio limit would stop uploads to each
+	// master after about 100 KiB. Seeding lifts that limit; the class policy still gates every peer.
+	cfg.Seed = true
 	cfg.Debug = clientDebug
 	cfg.Callbacks.CompletedHandshake = func(pc *torrent.PeerConn, infoHash torrent.InfoHash) {
 		log.Printf("BitTorrent handshake complete: remote=%s hash=%x peer_id=%x reserved=%x network=%s",

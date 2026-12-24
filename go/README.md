@@ -2,7 +2,7 @@
 
 A minimal inbound BitTorrent peer using `anacrolix/torrent`. Its custom TCP listener reads the standard 68-byte plaintext handshake, and if the info hash is already registered, returns the **same buffered connection** to anacrolix. Handshakes never create torrents.
 
-This is a prototype, not the relay. It accepts hash registration only from allowlisted source IPs, caps registered torrents, disables DHT/trackers/uTP and disables piece upload/download. Torrent metadata may still be exchanged. A first MSE/encrypted handshake cannot reveal an unknown hash; non-plaintext connections are passed to anacrolix, which can handle MSE only for hashes already registered.
+This is a prototype, not the relay. Hash registration is accepted only from allowlisted source IPs, caps registered torrents, and disables DHT/trackers/uTP and piece downloads. Each BitTorrent peer is classified by its remote IP: masters (`-allow`) may receive piece availability and piece uploads; every other peer is swarm and receives neither. Torrent metadata may still be exchanged. Connections that cannot be judged as plaintext are passed to anacrolix as possible MSE: a first byte other than 0x13, a 0x13 start whose protocol name does not match, or a 0x13 start that is still incomplete at the inspection deadline. These never create a torrent, and anacrolix refuses MSE for hashes it does not hold. The relay closes a socket without handing it on when a complete plaintext handshake names an unregistered hash, when it ends before a first byte or a complete candidate arrives, when no byte arrives before the inspection deadline, or when its pool is full at accept.
 
 ## Development setup
 
@@ -33,11 +33,29 @@ For the current host-network test, the host has `10.89.0.1` on the same network 
 
 `run.sh` builds the relay into a temporary directory under `BTR_TMP_ROOT` (default `/tmp`) and removes it on exit. SIGINT, SIGTERM, and SIGHUP sent to `run.sh` are forwarded to the relay for a clean shutdown.
 
-Registration is the only way to create a torrent: the control API below, through the internal registry (`torrent_registry.go`). Sessions get a fixed-capacity piece buffer, a tracker list, `-max-torrents` enforcement, and data upload and download disabled. An incoming handshake never creates a session; a handshake for an unregistered hash is closed. Restrict the BitTorrent port with a firewall to the master peer as well; the CIDR allowlist is not a replacement for firewalling.
+Registration is the only way to create a torrent: the control API below, through the internal registry (`torrent_registry.go`). Sessions get a fixed-capacity piece buffer, a tracker list, `-max-torrents` enforcement, and piece download disabled; uploads are governed by the peer class policy. An incoming handshake never creates a session; a complete plaintext handshake for an unregistered hash is closed, from any source.
+
+**Pending handshakes.** Each socket is inspected in its own goroutine. Pending sockets are bounded by two pools: 4 slots for sources in `-allow` and 16 for all others. A socket that finds its pool full is closed at once, before inspection. The relay closes a socket without handing it to anacrolix in these cases, and frees its slot before the close:
+- a complete plaintext handshake that names an unregistered hash;
+- an end of stream or reset before a first byte, or before a complete candidate;
+- no byte before the inspection deadline (`-handshake-timeout`, 5 seconds by default).
+
+A socket occupies its slot from accept through inspection. A 0x13 start that is still incomplete at the deadline is handed to anacrolix as a possible MSE connection. Such a socket occupies its slot for the whole inspection, up to `-handshake-timeout`, and then for the hold after the handoff, so it can hold a slot for roughly twice that long. A socket handed to anacrolix, such as a non-0x13 start, keeps its slot through the handoff.
+
+Handed-off sockets are bounded by a timer of `-handshake-timeout` plus one second. The timer starts at the handoff, so a socket cannot wait in the queue longer than that. When anacrolix takes the socket with `Accept`, the timer restarts for the same length, so the library's own handshake deadline falls inside the hold. The slot is released when the library completes the BitTorrent handshake, when the connection closes, or when the hold expires. Expiry also closes the socket.
+
+The library's own limit is 128 pending handshakes and 8 per IP. The pool bounds keep that limit unreachable from swarm sources. The pools are separate, so silent public sockets cannot take the master slots. `-handshake-timeout` also sets the library's handshake timeout, so the two stay consistent.
+
+### Access control and firewalling
+
+- **Control API (`-api-listen`):** firewall this port so only the controller's WireGuard address can reach it. `-allow` is also checked in the app, but it is not a substitute for a firewall.
+- **BitTorrent port (`-listen`):** do not restrict it to the master. The brief requires public peer sources, so the port must accept the connections that public discovery needs once Step 8 enables it. Until Step 8, the relay performs no automatic public discovery: DHT, trackers, and PEX are disabled. A public peer can still connect manually to a registered hash, so the port's reachability is not a discovery control.
+- **Peer classes are the access control for BitTorrent.** `-allow` marks masters, which may receive piece availability and piece uploads. Every other peer is swarm (or unknown) and receives neither, whatever its source. The class policy does not restrict downloads from public sources.
+- **Firewall rules** protect unrelated services on the host and limit exposure. They do not separate masters from swarm peers on the BitTorrent port.
 
 ## Control API
 
-The API listens on `-api-listen` only. It has one endpoint, `PUT /torrents/<hash>`, with no version prefix and no `DELETE`. There is no token: any request whose remote IP is not in `-allow` gets `403` before the path or method is checked. Restrict the API port with a firewall as well.
+The API listens on `-api-listen` only. It has one endpoint, `PUT /torrents/<hash>`, with no version prefix and no `DELETE`. There is no token: any request whose remote IP is not in `-allow` gets `403` before the path or method is checked. Firewall the API port as described under Access control.
 
 ### Request
 

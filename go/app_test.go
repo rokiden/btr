@@ -28,7 +28,12 @@ func testConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := DefaultConfig()
 	cfg.BitTorrentListenAddr = freeLoopbackAddr(t)
-	cfg.ControlAPIListenAddr = freeLoopbackAddr(t)
+	for {
+		cfg.ControlAPIListenAddr = freeLoopbackAddr(t)
+		if cfg.ControlAPIListenAddr != cfg.BitTorrentListenAddr {
+			break
+		}
+	}
 	return cfg
 }
 
@@ -40,7 +45,7 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
-	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "torrent client", "torrent registry", "control api listener", "control api"}; !reflect.DeepEqual(got, want) {
+	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "handshake listener", "torrent client", "torrent registry", "control api listener", "control api"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("registered resources = %v, want acquisition order %v", got, want)
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
@@ -127,6 +132,34 @@ func TestAPIServeFailureStopsApp(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("wait did not return after control API failure")
+	}
+	requireNotListening(t, cfg.BitTorrentListenAddr)
+	requireNotListening(t, cfg.ControlAPIListenAddr)
+	requireEmptyDir(t, root)
+}
+
+func TestHandshakeListenerFailureStopsApp(t *testing.T) {
+	root := t.TempDir()
+	cfg := testConfig(t)
+	a, err := startApp(cfg, root)
+	if err != nil {
+		t.Fatalf("startApp: %v", err)
+	}
+	waitForListener(t, cfg.BitTorrentListenAddr)
+
+	// An external raw-listener failure is fatal, but shutdown must not spin in the client's accept loop.
+	if err := a.listener.Close(); err != nil {
+		t.Fatalf("close raw BitTorrent listener: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.wait(context.Background()) }()
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "handshake listener") {
+			t.Fatalf("wait() = %v, want handshake listener failure", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait did not return after handshake listener failure")
 	}
 	requireNotListening(t, cfg.BitTorrentListenAddr)
 	requireNotListening(t, cfg.ControlAPIListenAddr)

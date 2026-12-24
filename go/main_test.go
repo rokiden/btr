@@ -21,37 +21,8 @@ type handshakeFixture struct {
 
 func newHandshakeFixture(t *testing.T) *handshakeFixture {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	buffer := newTestPieceBuffer(t, 16)
-	client, err := torrent.NewClient(newClientConfig(t.TempDir(), false, false))
-	if err != nil {
-		listener.Close()
-		t.Fatal(err)
-	}
-	allowed, err := parseCIDRs("127.0.0.0/8")
-	if err != nil {
-		client.Close()
-		listener.Close()
-		t.Fatal(err)
-	}
-	registry := newTorrentRegistry(client, buffer, 4)
-	incoming := &knownHashListener{
-		Listener:     listener,
-		registry:     registry,
-		allowedPeers: allowed,
-		handshakeTTL: time.Second,
-	}
-	client.AddListener(incoming)
-	t.Cleanup(func() {
-		registry.Close()
-		client.Close()
-		incoming.Close()
-		buffer.Close()
-	})
-	return &handshakeFixture{addr: listener.Addr().String(), client: client, registry: registry}
+	g := newGate(t, gateOptions{})
+	return &handshakeFixture{addr: g.addr.String(), client: g.client, registry: g.registry}
 }
 
 // dialHandshake sends a plaintext handshake for infoHash and returns the connection.

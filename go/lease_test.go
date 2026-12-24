@@ -201,7 +201,7 @@ func sessionAbsent(r *torrentRegistry, h metainfo.Hash) bool {
 // session, moves its deadline, and that the superseded deadline no longer expires anything.
 func TestLeaseRenewalBeforeDeadlineRetainsSession(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	h := testInfoHash(0xa1)
 	s := registerWithLease(t, f.registry, h, testLeaseTerm)
 
@@ -233,7 +233,7 @@ func TestLeaseRenewalBeforeDeadlineRetainsSession(t *testing.T) {
 // before its deadline and is torn down at the deadline.
 func TestLeaseExpiresAtExactDeadlineByTimer(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	h := testInfoHash(0xa2)
 	s := registerWithLease(t, f.registry, h, testLeaseTerm)
 
@@ -248,7 +248,7 @@ func TestLeaseExpiresAtExactDeadlineByTimer(t *testing.T) {
 // point may see the session, even if the expiry timer has not run.
 func TestLeaseExpiryAtDeadlineWithoutTimerRun(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	h := testInfoHash(0xa3)
 	s := registerWithLease(t, f.registry, h, testLeaseTerm)
 
@@ -266,7 +266,7 @@ func TestLeaseExpiryAtDeadlineWithoutTimerRun(t *testing.T) {
 // deadline retains the session even when the expiry timer has not run.
 func TestRenewalOneNanosecondBeforeDeadlineWins(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	h := testInfoHash(0xa4)
 	s := registerWithLease(t, f.registry, h, testLeaseTerm)
 	deadline := sessionLease(s)
@@ -294,7 +294,7 @@ func TestRenewalAtExactDeadlineLosesToExpiry(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			clock := newFakeClock()
-			f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+			f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 			h := testInfoHash(0xa5)
 			old := registerWithLease(t, f.registry, h, testLeaseTerm)
 			deadline := sessionLease(old)
@@ -324,7 +324,7 @@ func TestRenewalAtExactDeadlineLosesToExpiry(t *testing.T) {
 // and that the timer follows the earliest remaining deadline.
 func TestExpiryFiresOnlyDueSessions(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 4, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 4, clock)
 	a := testInfoHash(0xa6)
 	b := testInfoHash(0xa7)
 	sa := registerWithLease(t, f.registry, a, testLeaseTerm)
@@ -353,7 +353,7 @@ func TestExpiryFiresOnlyDueSessions(t *testing.T) {
 // torrent is closed. Even iterations run the renewal first and are deterministic; odd iterations race it.
 func TestSameDeadlineRaceIsDecidedByClock(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	type outcome struct {
 		s   *torrentSession
 		reg registration
@@ -423,7 +423,7 @@ func TestSameDeadlineRaceIsDecidedByClock(t *testing.T) {
 // writes and pins, and the freed pool admits a piece that needs all of its capacity.
 func TestExpiryReleasesStorageToPool(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	h := testInfoHash(0xa8)
 	s := registerWithLease(t, f.registry, h, testLeaseTerm)
 
@@ -483,7 +483,7 @@ func TestExpiryReleasesStorageToPool(t *testing.T) {
 // that runs after Close does nothing.
 func TestRegistryCloseStopsExpiryTimer(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	h := testInfoHash(0xaa)
 	s := registerWithLease(t, f.registry, h, testLeaseTerm)
 	if clock.Pending() != 1 {
@@ -514,7 +514,7 @@ func TestRegistryCloseStopsExpiryTimer(t *testing.T) {
 // channel closes, so a lazy expiry on a registry call cannot stand in for the timer. The only code that
 // closes the torrent on this path is the expiry timer.
 func TestRealClockExpiresSessionWithoutTestClock(t *testing.T) {
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, systemClock{})
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, systemClock{})
 	h := testInfoHash(0xab)
 	s, _, err := f.registry.Register(h, nil, 50*time.Millisecond)
 	if err != nil {
@@ -564,7 +564,7 @@ func TestControlPUTAtLeaseEndCreatesNewSession(t *testing.T) {
 // registry must start no goroutine of its own.
 func TestExpiryCyclesDoNotLeakGoroutines(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	baseline := runtime.NumGoroutine()
 
 	for i := range 50 {

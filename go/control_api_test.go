@@ -37,7 +37,7 @@ type controlFixture struct {
 func newControlFixture(t *testing.T, blocks, maxTorrents int, allow string) *controlFixture {
 	t.Helper()
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), false, false), blocks, maxTorrents, clock)
+	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), blocks, maxTorrents, clock)
 	allowed, err := parseCIDRs(allow)
 	if err != nil {
 		t.Fatal(err)
