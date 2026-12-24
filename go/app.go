@@ -10,6 +10,7 @@ import (
 	"os"
 
 	"github.com/anacrolix/torrent"
+	"golang.org/x/time/rate"
 )
 
 // app owns the process resources. Its lifecycle closes them in reverse acquisition order: the control API
@@ -29,6 +30,10 @@ type app struct {
 	apiListener net.Listener
 	apiErr      <-chan error
 	lifecycle   *lifecycle
+
+	// The global peer-data limiters, shared by every peer connection. They hold no resources to release.
+	downloadLimiter *rate.Limiter
+	uploadLimiter   *rate.Limiter
 }
 
 // startApp validates cfg and acquires resources. dataRoot is the parent of the temporary storage
@@ -90,6 +95,10 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	}
 	// The library's handshake deadline matches the inspection deadline, and its pending slot ends before the hold.
 	clientCfg.HandshakesTimeout = cfg.HandshakeTimeout
+	downloadLimiter, uploadLimiter, err := wireGlobalRateLimits(clientCfg, cfg.GlobalDownloadBytesPerSec, cfg.GlobalUploadBytesPerSec)
+	if err != nil {
+		return fail(fmt.Errorf("configure global rate limits: %w", err))
+	}
 	attachHandshakeRelease(clientCfg, slots)
 	client, err := newRelayClient(clientCfg)
 	if err != nil {
@@ -132,20 +141,23 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		cfg.masterAllowlistString(), buffer.Stats().CapacityBytes, cfg.MaxActiveTorrents)
 	log.Printf("control api listening on %s (PUT /torrents/<hash>); each request supplies its lease",
 		apiListener.Addr())
-	log.Printf("configured but not yet active: metrics=%s global-download-bytes-per-sec=%d global-upload-bytes-per-sec=%d",
-		cfg.MetricsListenAddr, cfg.GlobalDownloadBytesPerSec, cfg.GlobalUploadBytesPerSec)
+	log.Printf("global peer-data limits, shared by all peer connections: download %d bytes/sec (master and swarm peers), upload %d bytes/sec (piece data sent to masters); tracker and DHT traffic is not limited",
+		cfg.GlobalDownloadBytesPerSec, cfg.GlobalUploadBytesPerSec)
+	log.Printf("configured but not yet active: metrics=%s", cfg.MetricsListenAddr)
 
 	return &app{
-		cfg:         cfg,
-		dataDir:     dataDir,
-		client:      client,
-		buffer:      buffer,
-		registry:    registry,
-		listener:    listener,
-		incoming:    incoming,
-		apiListener: apiListener,
-		apiErr:      apiErr,
-		lifecycle:   life,
+		cfg:             cfg,
+		dataDir:         dataDir,
+		client:          client,
+		buffer:          buffer,
+		registry:        registry,
+		listener:        listener,
+		incoming:        incoming,
+		apiListener:     apiListener,
+		apiErr:          apiErr,
+		lifecycle:       life,
+		downloadLimiter: downloadLimiter,
+		uploadLimiter:   uploadLimiter,
 	}, nil
 }
 

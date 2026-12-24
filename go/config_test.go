@@ -178,6 +178,8 @@ func TestParseConfigRejectsInvalidValues(t *testing.T) {
 		{"removed lease flag", []string{"-lease-duration", "60s"}, "flag provided but not defined"},
 		{"zero download limit", []string{"-global-download-bytes-per-sec", "0"}, "-global-download-bytes-per-sec must be positive"},
 		{"negative upload limit", []string{"-global-upload-bytes-per-sec", "-5"}, "-global-upload-bytes-per-sec must be positive"},
+		{"min int64 download limit", []string{"-global-download-bytes-per-sec", "-9223372036854775808"}, "-global-download-bytes-per-sec must be positive"},
+		{"non-numeric upload limit", []string{"-global-upload-bytes-per-sec", "25MiB"}, "invalid value"},
 		{"hostname bt listen", []string{"-listen", "localhost:6881"}, "host must be an IP literal"},
 		{"empty host bt listen", []string{"-listen", ":6881"}, "host must be an IP literal"},
 		{"bt listen without port", []string{"-listen", "127.0.0.1"}, "must be host:port"},

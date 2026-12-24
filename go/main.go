@@ -135,6 +135,8 @@ func parseCIDRs(value string) ([]*net.IPNet, error) {
 // and obtain metadata. The library's built-in TCP listener stays disabled because incoming TCP
 // handshakes must pass through knownHashListener; newRelayClient adds TCP dialers for outgoing
 // connections. uTP and DHT share the client's UDP socket, configured by configureClientListen.
+//
+// The global peer-data limiters are not set here; startApp applies them with wireGlobalRateLimits.
 func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebug bool) *torrent.ClientConfig {
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = dataDir
