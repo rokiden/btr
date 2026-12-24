@@ -39,16 +39,16 @@ func (c *replayConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
 }
 
-type registeringListener struct {
+// knownHashListener accepts peer connections from allowlisted addresses. A plaintext handshake is
+// replayed to anacrolix only if its info hash is already registered. It never creates a torrent.
+type knownHashListener struct {
 	net.Listener
-	client       *torrent.Client
+	registry     *torrentRegistry
 	allowedPeers []*net.IPNet
-	maxTorrents  int
 	handshakeTTL time.Duration
-	known        map[metainfo.Hash]struct{}
 }
 
-func (l *registeringListener) Accept() (net.Conn, error) {
+func (l *knownHashListener) Accept() (net.Conn, error) {
 	for {
 		conn, err := l.Listener.Accept()
 		if err != nil {
@@ -92,22 +92,10 @@ func (l *registeringListener) Accept() (net.Conn, error) {
 
 			var infoHash metainfo.Hash
 			copy(infoHash[:], handshake[infoHashStart:infoHashEnd])
-			if _, ok := l.known[infoHash]; !ok {
-				if len(l.known) >= l.maxTorrents {
-					log.Printf("%s: rejecting new torrent %x: active torrent limit reached", remote, infoHash)
-					conn.Close()
-					continue
-				}
-				l.client.AddTorrentOpt(torrent.AddTorrentOpts{
-					InfoHash:             infoHash,
-					DisallowDataDownload: true,
-					DisallowDataUpload:   true,
-					DeferStorageOpen:     true,
-				})
-				l.known[infoHash] = struct{}{}
-				log.Printf("torrent registered: hash=%x source=%s active=%d/%d", infoHash, remote, len(l.known), l.maxTorrents)
-			} else {
-				log.Printf("torrent already registered: hash=%x source=%s", infoHash, remote)
+			if !l.registry.Contains(infoHash) {
+				log.Printf("%s: rejecting handshake for unregistered torrent %x", remote, infoHash)
+				conn.Close()
+				continue
 			}
 			log.Printf("plaintext handshake parsed: remote=%s info_hash=%x peer_id=%x reserved=%x",
 				remote,
@@ -205,7 +193,7 @@ func peerDescription(pc *torrent.PeerConn) string {
 	)
 }
 
-func (l *registeringListener) peerAllowed(addr net.Addr) bool {
+func (l *knownHashListener) peerAllowed(addr net.Addr) bool {
 	tcpAddr, ok := addr.(*net.TCPAddr)
 	if !ok {
 		return false

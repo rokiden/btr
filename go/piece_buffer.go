@@ -28,6 +28,7 @@ var (
 	errPieceRange       = errors.New("piece access outside piece bounds")
 	errTorrentClosed    = errors.New("buffer torrent is closed")
 	errReaderClosed     = errors.New("piece reader is closed")
+	errBufferClosed     = errors.New("piece buffer is closed")
 )
 
 // pieceBuffer is a strictly bounded in-memory piece store shared by every torrent that uses it.
@@ -50,6 +51,7 @@ type pieceBuffer struct {
 	pieces   map[pieceKey]*bufferedPiece
 	torrents map[uint64]struct{} // open handles
 	lastID   uint64
+	closed   bool // guarded by mu; no new handles after Close
 
 	capacityBytes   int64
 	capacityFunc    func() (int64, bool)
@@ -137,7 +139,27 @@ func (b *pieceBuffer) Stats() BufferStats {
 // OpenTorrent implements storage.ClientImpl. Piece geometry arrives with each Piece call, so info and
 // infoHash are not needed.
 func (b *pieceBuffer) OpenTorrent(_ context.Context, _ *metainfo.Info, _ metainfo.Hash) (storage.TorrentImpl, error) {
-	return b.openTorrent().Impl(), nil
+	t, err := b.openTorrent()
+	if err != nil {
+		return storage.TorrentImpl{}, err
+	}
+	return t.Impl(), nil
+}
+
+// Close closes every open handle, releasing its unpinned pieces, and rejects later opens. Pinned pieces
+// keep their blocks until their readers close, so Close never frees memory a reader can still reach.
+// It is idempotent.
+func (b *pieceBuffer) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	b.torrents = make(map[uint64]struct{})
+	for k, piece := range b.pieces {
+		if piece.pins == 0 {
+			b.releaseLocked(k, piece)
+		}
+	}
+	return nil
 }
 
 // bufferTorrent is one open torrent handle. Its pieces are released by Close, or by ReleasePiece when
@@ -147,13 +169,17 @@ type bufferTorrent struct {
 	id  uint64
 }
 
-func (b *pieceBuffer) openTorrent() *bufferTorrent {
+// openTorrent creates a handle. It fails after Close.
+func (b *pieceBuffer) openTorrent() (*bufferTorrent, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return nil, errBufferClosed
+	}
 	b.lastID++
 	t := &bufferTorrent{buf: b, id: b.lastID}
 	b.torrents[t.id] = struct{}{}
-	return t
+	return t, nil
 }
 
 // Impl returns the storage.TorrentImpl that the torrent library uses for this handle. Capacity is the

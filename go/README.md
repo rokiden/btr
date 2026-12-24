@@ -1,6 +1,6 @@
 # Go hash-on-handshake prototype
 
-A minimal inbound BitTorrent peer using `anacrolix/torrent`. Its custom TCP listener reads the standard 68-byte plaintext handshake, registers the received info hash with the client, then returns the **same buffered connection** to anacrolix. This tests whether dynamic registration can happen before the library handles that connection.
+A minimal inbound BitTorrent peer using `anacrolix/torrent`. Its custom TCP listener reads the standard 68-byte plaintext handshake, and if the info hash is already registered, returns the **same buffered connection** to anacrolix. Handshakes never create torrents.
 
 This is a prototype, not the relay. It accepts hash registration only from allowlisted source IPs, caps registered torrents, disables DHT/trackers/uTP and disables piece upload/download. Torrent metadata may still be exchanged. A first MSE/encrypted handshake cannot reveal an unknown hash; non-plaintext connections are passed to anacrolix, which can handle MSE only for hashes already registered.
 
@@ -33,7 +33,7 @@ For the current host-network test, the host has `10.89.0.1` on the same network 
 
 `run.sh` builds the relay into a temporary directory under `BTR_TMP_ROOT` (default `/tmp`) and removes it on exit. SIGINT, SIGTERM, and SIGHUP sent to `run.sh` are forwarded to the relay for a clean shutdown.
 
-Then use qBittorrent's **Add peers** on a torrent it already knows, targeting the listener address. The received handshake registers its hash and is replayed to anacrolix. Restrict the port with a firewall to the master peer as well; the CIDR allowlist is not a replacement for firewalling.
+Registration is the only way to create a torrent. The control API that performs it is not implemented yet (PLAN.md Step 5), so until then every incoming handshake is rejected and no torrent is created. Sessions are created by the internal registry (`torrent_registry.go`) with a fixed-capacity piece buffer, a tracker list, `-max-torrents` enforcement, and data upload and download disabled. Restrict the port with a firewall to the master peer as well; the CIDR allowlist is not a replacement for firewalling.
 
 Connection lifecycle, peer IDs, reserved bits, extension-handshake capabilities, registration, and close events are logged by default. With `-wire-debug`, BITFIELD messages include the piece count, have/missing ranges, and normalized bitmap hex. If metadata has not arrived yet, the raw bitmap is logged first and the piece-aware summary is logged once metadata becomes available. Other peer-wire messages log their type and sizes without payload contents. `-debug` enables anacrolix's internal debug output, which may include torrent names or metadata-derived text.
 

@@ -9,18 +9,20 @@ import (
 	"os"
 
 	"github.com/anacrolix/torrent"
-	"github.com/anacrolix/torrent/metainfo"
 )
 
-// app owns the process resources. Its lifecycle closes them in reverse acquisition order:
-// registered HTTP servers, then the torrent client, then the BitTorrent listener, then storage.
-// The client does not close listeners passed to AddListener, so the listener is closed explicitly.
+// app owns the process resources. Its lifecycle closes them in reverse acquisition order: registered
+// HTTP servers, the torrent registry (dropping every session), the torrent client, the piece buffer,
+// the BitTorrent listener, and then the storage directory. The client does not close listeners passed
+// to AddListener, so the listener is closed explicitly.
 type app struct {
 	cfg       Config
 	dataDir   string
 	client    *torrent.Client
+	buffer    *pieceBuffer
+	registry  *torrentRegistry
 	listener  net.Listener
-	incoming  *registeringListener
+	incoming  *knownHashListener
 	lifecycle *lifecycle
 }
 
@@ -49,33 +51,45 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	}
 	life.add("bittorrent listener", listener.Close)
 
+	buffer, err := newPieceBuffer(cfg.MaxBufferBytes)
+	if err != nil {
+		return fail(fmt.Errorf("create piece buffer: %w", err))
+	}
+	life.add("piece buffer", buffer.Close)
+
 	client, err := torrent.NewClient(newClientConfig(dataDir, cfg.ClientDebug, cfg.WireDebug))
 	if err != nil {
 		return fail(fmt.Errorf("create torrent client: %w", err))
 	}
 	life.add("torrent client", func() error { return errors.Join(client.Close()...) })
 
-	incoming := &registeringListener{
+	// Registered last so it closes first: its sessions are dropped while the client is still open.
+	registry := newTorrentRegistry(client, buffer, cfg.MaxActiveTorrents)
+	life.add("torrent registry", registry.Close)
+
+	incoming := &knownHashListener{
 		Listener:     listener,
-		client:       client,
+		registry:     registry,
 		allowedPeers: cfg.MasterAllowlist,
-		maxTorrents:  cfg.MaxActiveTorrents,
 		handshakeTTL: cfg.HandshakeTimeout,
-		known:        make(map[metainfo.Hash]struct{}),
 	}
 	client.AddListener(incoming)
 
-	log.Printf("listening on %s; only %s may register hashes; piece upload/download and discovery are disabled",
-		listener.Addr(), cfg.masterAllowlistString())
+	log.Printf("listening on %s; handshakes are accepted only for registered hashes; piece upload/download and discovery are disabled",
+		listener.Addr())
 	log.Printf("plaintext peer handshakes are inspected and replayed into anacrolix; known-hash MSE connections are delegated to it")
-	log.Printf("configured but not yet active: control-api=%s metrics=%s max-buffer-bytes=%d lease=%s global-download-bytes-per-sec=%d global-upload-bytes-per-sec=%d",
-		cfg.ControlAPIListenAddr, cfg.MetricsListenAddr, cfg.MaxBufferBytes, cfg.LeaseDuration,
+	log.Printf("allowed peers: %s; piece buffer: %d bytes; max torrents: %d",
+		cfg.masterAllowlistString(), buffer.Stats().CapacityBytes, cfg.MaxActiveTorrents)
+	log.Printf("configured but not yet active: control-api=%s metrics=%s lease=%s global-download-bytes-per-sec=%d global-upload-bytes-per-sec=%d",
+		cfg.ControlAPIListenAddr, cfg.MetricsListenAddr, cfg.LeaseDuration,
 		cfg.GlobalDownloadBytesPerSec, cfg.GlobalUploadBytesPerSec)
 
 	return &app{
 		cfg:       cfg,
 		dataDir:   dataDir,
 		client:    client,
+		buffer:    buffer,
+		registry:  registry,
 		listener:  listener,
 		incoming:  incoming,
 		lifecycle: life,

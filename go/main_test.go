@@ -11,72 +11,82 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 )
 
-func TestIncomingHandshakeRegistersHashAndReplaysSocket(t *testing.T) {
+// handshakeFixture runs the production client configuration behind knownHashListener, with a
+// registry that is the only creator of torrents.
+type handshakeFixture struct {
+	addr     string
+	client   *torrent.Client
+	registry *torrentRegistry
+}
+
+func newHandshakeFixture(t *testing.T) *handshakeFixture {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	cfg := torrent.NewDefaultClientConfig()
-	cfg.DataDir = t.TempDir()
-	cfg.AcceptPeerConnections = true
-	cfg.AlwaysWantConns = true
-	cfg.DisableTCP = true
-	cfg.DisableUTP = true
-	cfg.NoDHT = true
-	cfg.DisableTrackers = true
-	cfg.NoDefaultPortForwarding = true
-	cfg.DialForPeerConns = false
-	cfg.DisableWebseeds = true
-	cfg.DisableWebtorrent = true
-	client, err := torrent.NewClient(cfg)
+	buffer := newTestPieceBuffer(t, 16)
+	client, err := torrent.NewClient(newClientConfig(t.TempDir(), false, false))
 	if err != nil {
 		listener.Close()
 		t.Fatal(err)
 	}
-
 	allowed, err := parseCIDRs("127.0.0.0/8")
 	if err != nil {
 		client.Close()
 		listener.Close()
 		t.Fatal(err)
 	}
-	incoming := &registeringListener{
+	registry := newTorrentRegistry(client, buffer, 4)
+	incoming := &knownHashListener{
 		Listener:     listener,
-		client:       client,
+		registry:     registry,
 		allowedPeers: allowed,
-		maxTorrents:  1,
 		handshakeTTL: time.Second,
-		known:        make(map[metainfo.Hash]struct{}),
 	}
 	client.AddListener(incoming)
 	t.Cleanup(func() {
+		registry.Close()
 		client.Close()
 		incoming.Close()
+		buffer.Close()
 	})
+	return &handshakeFixture{addr: listener.Addr().String(), client: client, registry: registry}
+}
 
-	peer, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+// dialHandshake sends a plaintext handshake for infoHash and returns the connection.
+func (f *handshakeFixture) dialHandshake(t *testing.T, infoHash metainfo.Hash) net.Conn {
+	t.Helper()
+	peer, err := net.DialTimeout("tcp", f.addr, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer peer.Close()
+	t.Cleanup(func() { peer.Close() })
 	if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-
 	want := make([]byte, handshakeLen)
 	want[0] = byte(protocolLen)
 	copy(want[1:], protocolName)
-	for i := infoHashStart; i < infoHashEnd; i++ {
-		want[i] = byte(i)
-	}
+	copy(want[infoHashStart:infoHashEnd], infoHash[:])
 	for i := peerIDStart; i < peerIDEnd; i++ {
 		want[i] = byte(i)
 	}
 	if _, err := peer.Write(want); err != nil {
 		t.Fatal(err)
 	}
+	return peer
+}
 
+func TestRegisteredHashIsReplayedToClient(t *testing.T) {
+	f := newHandshakeFixture(t)
+	infoHash := testInfoHash(0x11)
+	session, created, err := f.registry.Register(infoHash, nil)
+	if err != nil || !created {
+		t.Fatalf("Register = created %t, err %v; want created", created, err)
+	}
+
+	peer := f.dialHandshake(t, infoHash)
 	got := make([]byte, handshakeLen)
 	if _, err := io.ReadFull(peer, got); err != nil {
 		t.Fatalf("read response handshake: %v", err)
@@ -84,14 +94,52 @@ func TestIncomingHandshakeRegistersHashAndReplaysSocket(t *testing.T) {
 	if got[0] != byte(protocolLen) || string(got[1:1+protocolLen]) != protocolName {
 		t.Fatalf("response is not a BitTorrent handshake: %x", got)
 	}
-	if !bytes.Equal(got[infoHashStart:infoHashEnd], want[infoHashStart:infoHashEnd]) {
-		t.Fatalf("response info hash = %x, want %x", got[infoHashStart:infoHashEnd], want[infoHashStart:infoHashEnd])
+	if !bytes.Equal(got[infoHashStart:infoHashEnd], infoHash[:]) {
+		t.Fatalf("response info hash = %x, want %x", got[infoHashStart:infoHashEnd], infoHash)
 	}
 
-	var infoHash metainfo.Hash
-	copy(infoHash[:], want[infoHashStart:infoHashEnd])
-	if _, ok := client.Torrent(infoHash); !ok {
-		t.Fatalf("torrent hash %x was not registered", infoHash)
+	tor, ok := f.client.Torrent(infoHash)
+	if !ok || tor != session.torrent {
+		t.Fatal("client torrent is not the registered session's torrent")
+	}
+}
+
+func TestUnregisteredHashIsRejectedWithoutTorrent(t *testing.T) {
+	f := newHandshakeFixture(t)
+	infoHash := testInfoHash(0x22)
+
+	peer := f.dialHandshake(t, infoHash)
+	// The listener closes the connection before anacrolix sees it, so no response arrives.
+	got := make([]byte, handshakeLen)
+	if n, err := io.ReadFull(peer, got); err == nil {
+		t.Fatalf("read %d bytes from rejected handshake, want connection closed", n)
+	}
+
+	if _, ok := f.client.Torrent(infoHash); ok {
+		t.Fatal("unregistered handshake created a client torrent")
+	}
+	if f.registry.Len() != 0 {
+		t.Fatalf("registry has %d sessions after unregistered handshake, want 0", f.registry.Len())
+	}
+}
+
+func TestDroppedHashIsRejectedAfterDrop(t *testing.T) {
+	f := newHandshakeFixture(t)
+	infoHash := testInfoHash(0x33)
+	if _, _, err := f.registry.Register(infoHash, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !f.registry.Drop(infoHash) {
+		t.Fatal("Drop reported no session")
+	}
+
+	peer := f.dialHandshake(t, infoHash)
+	got := make([]byte, handshakeLen)
+	if n, err := io.ReadFull(peer, got); err == nil {
+		t.Fatalf("read %d bytes from handshake for dropped hash, want connection closed", n)
+	}
+	if _, ok := f.client.Torrent(infoHash); ok {
+		t.Fatal("handshake for dropped hash recreated the client torrent")
 	}
 }
 

@@ -32,6 +32,16 @@ func testPiece(h *bufferTorrent, index int, length int64) *bufferPiece {
 	return &bufferPiece{t: h, index: index, length: length}
 }
 
+// openTestTorrent opens a handle or fails the test.
+func openTestTorrent(t *testing.T, b *pieceBuffer) *bufferTorrent {
+	t.Helper()
+	h, err := b.openTorrent()
+	if err != nil {
+		t.Fatalf("openTorrent: %v", err)
+	}
+	return h
+}
+
 func pattern(n int, seed byte) []byte {
 	b := make([]byte, n)
 	for i := range b {
@@ -103,7 +113,7 @@ func TestPieceBufferDefaultConfigCapacityIsExact(t *testing.T) {
 
 func TestPieceBufferExactCapacityWithVariableSizes(t *testing.T) {
 	b := newTestPieceBuffer(t, 16)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	// Charged blocks: 1 + 3 + 5 + 7 = 16, which fills the pool exactly. The second piece is not a
 	// block multiple, so it is charged its rounded-up size.
 	lengths := []int64{testBlock, 3*testBlock - 100, 5 * testBlock, 7 * testBlock}
@@ -140,7 +150,7 @@ func TestPieceBufferExactCapacityWithVariableSizes(t *testing.T) {
 
 func TestPieceBufferOverCapBackpressureLeavesNoPartialState(t *testing.T) {
 	b := newTestPieceBuffer(t, 4)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	if _, err := testPiece(h, 0, 3*testBlock).WriteAt([]byte{1}, 0); err != nil {
 		t.Fatalf("admit: %v", err)
 	}
@@ -184,7 +194,7 @@ func TestPieceBufferOverCapBackpressureLeavesNoPartialState(t *testing.T) {
 
 func TestPieceBufferRejectsOutOfRangeWriteWithoutAdmission(t *testing.T) {
 	b := newTestPieceBuffer(t, 2)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	p := testPiece(h, 0, testBlock+10)
 
 	for _, tc := range []struct {
@@ -205,7 +215,7 @@ func TestPieceBufferRejectsOutOfRangeWriteWithoutAdmission(t *testing.T) {
 
 func TestPieceBufferPartialWriteCleanupZeroesAndFrees(t *testing.T) {
 	b := newTestPieceBuffer(t, 4)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	p := testPiece(h, 0, 3*testBlock)
 
 	// A partial write across blocks 1 and 2 admits the whole piece, which is charged 3 blocks.
@@ -243,7 +253,7 @@ func TestPieceBufferPartialWriteCleanupZeroesAndFrees(t *testing.T) {
 
 func TestPieceBufferReusedSlotsDoNotExposeStaleData(t *testing.T) {
 	b := newTestPieceBuffer(t, 1)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	old := testPiece(h, 0, testBlock)
 	if _, err := old.WriteAt(pattern(testBlock, 0x77), 0); err != nil {
 		t.Fatalf("write: %v", err)
@@ -272,7 +282,7 @@ func TestPieceBufferReusedSlotsDoNotExposeStaleData(t *testing.T) {
 
 func TestPieceBufferPinnedPieceCannotBeReleasedOverwrittenOrReused(t *testing.T) {
 	b := newTestPieceBuffer(t, 2)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	a := testPiece(h, 0, 2*testBlock)
 	want := pattern(2*testBlock, 0x11)
 	if _, err := a.WriteAt(want, 0); err != nil {
@@ -328,7 +338,7 @@ func TestPieceBufferPinnedPieceCannotBeReleasedOverwrittenOrReused(t *testing.T)
 
 func TestPieceBufferMarkCompleteAccounting(t *testing.T) {
 	b := newTestPieceBuffer(t, 2)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	p := testPiece(h, 0, testBlock+1)
 	if _, err := p.WriteAt(pattern(testBlock+1, 3), 0); err != nil {
 		t.Fatalf("write: %v", err)
@@ -369,8 +379,8 @@ func TestPieceBufferMarkCompleteAccounting(t *testing.T) {
 
 func TestPieceBufferTorrentsAreIsolatedAndReopenedHandlesSeeNoStaleData(t *testing.T) {
 	b := newTestPieceBuffer(t, 4)
-	h1 := b.openTorrent()
-	h2 := b.openTorrent()
+	h1 := openTestTorrent(t, b)
+	h2 := openTestTorrent(t, b)
 	want1 := pattern(testBlock, 1)
 	want2 := pattern(testBlock, 2)
 	if _, err := testPiece(h1, 0, testBlock).WriteAt(want1, 0); err != nil {
@@ -401,7 +411,7 @@ func TestPieceBufferTorrentsAreIsolatedAndReopenedHandlesSeeNoStaleData(t *testi
 		t.Fatalf("Close: %v", err)
 	}
 	// A new open of the same info hash gets a new identity and must not see h1's piece.
-	h3 := b.openTorrent()
+	h3 := openTestTorrent(t, b)
 	if _, err := testPiece(h3, 0, testBlock).ReadAt(make([]byte, 1), 0); !errors.Is(err, errPieceNotBuffered) {
 		t.Fatalf("reopened handle read: err = %v, want errPieceNotBuffered", err)
 	}
@@ -424,7 +434,7 @@ func TestPieceBufferTorrentsAreIsolatedAndReopenedHandlesSeeNoStaleData(t *testi
 
 func TestPieceBufferClosedTorrentDefersPinnedRelease(t *testing.T) {
 	b := newTestPieceBuffer(t, 4)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	if _, err := testPiece(h, 0, testBlock).WriteAt([]byte{1}, 0); err != nil {
 		t.Fatalf("admit unpinned: %v", err)
 	}
@@ -466,7 +476,7 @@ func TestPieceBufferClosedTorrentDefersPinnedRelease(t *testing.T) {
 
 func TestPieceBufferReadAtBoundsAndEOF(t *testing.T) {
 	b := newTestPieceBuffer(t, 1)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	p := testPiece(h, 0, 10)
 	if _, err := p.WriteAt([]byte("0123456789"), 0); err != nil {
 		t.Fatalf("write: %v", err)
@@ -486,7 +496,7 @@ func TestPieceBufferReadAtBoundsAndEOF(t *testing.T) {
 
 func TestPieceBufferConcurrentReadersAndRelease(t *testing.T) {
 	b := newTestPieceBuffer(t, 4)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 	p := testPiece(h, 0, 2*testBlock)
 	want := pattern(2*testBlock, 0x3C)
 	if _, err := p.WriteAt(want, 0); err != nil {
@@ -560,7 +570,7 @@ func TestPieceBufferConcurrentReadersAndRelease(t *testing.T) {
 func TestPieceBufferConcurrentAdmissionNeverExceedsCapacity(t *testing.T) {
 	const capacityBlocks, goroutines = 8, 32
 	b := newTestPieceBuffer(t, capacityBlocks)
-	h := b.openTorrent()
+	h := openTestTorrent(t, b)
 
 	var admitted atomic.Int64
 	errs := make(chan error, goroutines)

@@ -41,13 +41,22 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
-	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "torrent client"}; !reflect.DeepEqual(got, want) {
+	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "torrent client", "torrent registry"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("registered resources = %v, want acquisition order %v", got, want)
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
 		t.Fatalf("storage dirs under root = %d (err %v), want 1", len(entries), err)
 	}
 	waitForListener(t, cfg.BitTorrentListenAddr)
+
+	// A registered session must be dropped by Close, with its storage handle.
+	infoHash := testInfoHash(0xA1)
+	if _, _, err := a.registry.Register(infoHash, [][]string{{"https://tracker.example/announce"}}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if got := a.buffer.Stats().OpenTorrents; got != 1 {
+		t.Fatalf("buffer open handles before Close = %d, want 1", got)
+	}
 
 	// Stand in for a future HTTP listener: register it the way later steps will.
 	apiAddr := freeLoopbackAddr(t)
@@ -78,6 +87,15 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	case <-a.client.Closed():
 	default:
 		t.Fatal("torrent client is still open after Close")
+	}
+	if a.registry.Len() != 0 || a.registry.Contains(infoHash) {
+		t.Fatal("registry still holds sessions after Close")
+	}
+	if got := a.buffer.Stats().OpenTorrents; got != 0 {
+		t.Fatalf("buffer open handles after Close = %d, want 0", got)
+	}
+	if _, err := a.buffer.openTorrent(); err == nil {
+		t.Fatal("piece buffer accepted a handle after Close")
 	}
 	requireEmptyDir(t, root)
 
