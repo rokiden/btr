@@ -279,6 +279,27 @@ func TestValidateReportsAllInvalidFields(t *testing.T) {
 	}
 }
 
+func TestMaxBufferBytesBlockBoundary(t *testing.T) {
+	below := validConfig()
+	below.MaxBufferBytes = pieceBlockSize - 1
+	err := below.Validate()
+	if err == nil || !strings.Contains(err.Error(), "-max-buffer-bytes must be at least one piece block") {
+		t.Fatalf("Validate() with %d bytes = %v, want one-block error", below.MaxBufferBytes, err)
+	}
+	if _, berr := newPieceBuffer(below.MaxBufferBytes); berr == nil {
+		t.Fatalf("newPieceBuffer(%d) accepted a size Validate rejects", below.MaxBufferBytes)
+	}
+
+	exact := validConfig()
+	exact.MaxBufferBytes = pieceBlockSize
+	if err := exact.Validate(); err != nil {
+		t.Fatalf("Validate() with exactly one block = %v, want nil", err)
+	}
+	if _, err := newPieceBuffer(exact.MaxBufferBytes); err != nil {
+		t.Fatalf("newPieceBuffer(%d) = %v, want nil", exact.MaxBufferBytes, err)
+	}
+}
+
 func TestZeroConfigReportsEveryRequiredAddress(t *testing.T) {
 	err := (Config{}).Validate()
 	if err == nil {

@@ -174,6 +174,8 @@ func (c Config) Validate() error {
 	}
 	if c.MaxBufferBytes <= 0 {
 		errs = append(errs, fmt.Errorf("-max-buffer-bytes must be positive, got %d", c.MaxBufferBytes))
+	} else if c.MaxBufferBytes < pieceBlockSize {
+		errs = append(errs, fmt.Errorf("-max-buffer-bytes must be at least one piece block (%d bytes), got %d", pieceBlockSize, c.MaxBufferBytes))
 	}
 	if c.LeaseDuration <= 0 {
 		errs = append(errs, fmt.Errorf("-lease-duration must be positive, got %s", c.LeaseDuration))

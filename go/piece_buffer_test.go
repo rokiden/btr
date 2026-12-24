@@ -1,0 +1,653 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
+)
+
+const testBlock = pieceBlockSize
+
+func newTestPieceBuffer(t *testing.T, blocks int) *pieceBuffer {
+	t.Helper()
+	b, err := newPieceBuffer(int64(blocks) * pieceBlockSize)
+	if err != nil {
+		t.Fatalf("newPieceBuffer(%d blocks): %v", blocks, err)
+	}
+	return b
+}
+
+// testPiece returns a piece of the given length from handle h, bypassing metainfo so tests can use
+// arbitrary piece sizes.
+func testPiece(h *bufferTorrent, index int, length int64) *bufferPiece {
+	return &bufferPiece{t: h, index: index, length: length}
+}
+
+func pattern(n int, seed byte) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = seed + byte(i%251)
+	}
+	return b
+}
+
+// requireBufferInvariants checks that every block is owned exactly once, by one piece or by the free
+// list, and that every free block is zeroed.
+func requireBufferInvariants(t *testing.T, b *pieceBuffer) {
+	t.Helper()
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	count := make([]int, b.blocks)
+	for _, piece := range b.pieces {
+		for _, blk := range piece.blocks {
+			count[blk]++
+		}
+	}
+	for _, blk := range b.free {
+		count[blk]++
+	}
+	for blk, c := range count {
+		if c != 1 {
+			t.Fatalf("block %d owned %d times, want exactly once", blk, c)
+		}
+	}
+	for _, blk := range b.free {
+		start := blk * pieceBlockSize
+		if !bytes.Equal(b.slab[start:start+pieceBlockSize], make([]byte, pieceBlockSize)) {
+			t.Fatalf("free block %d holds stale data", blk)
+		}
+	}
+}
+
+func requireStats(t *testing.T, b *pieceBuffer, want BufferStats) {
+	t.Helper()
+	if got := b.Stats(); got != want {
+		t.Fatalf("Stats() = %+v, want %+v", got, want)
+	}
+}
+
+func TestPieceBufferConstructorBounds(t *testing.T) {
+	for _, bad := range []int64{-1, 0, testBlock - 1} {
+		if _, err := newPieceBuffer(bad); err == nil {
+			t.Errorf("newPieceBuffer(%d) succeeded, want error", bad)
+		}
+	}
+
+	b, err := newPieceBuffer(3*testBlock + 5)
+	if err != nil {
+		t.Fatalf("newPieceBuffer: %v", err)
+	}
+	if got, want := b.Stats().CapacityBytes, int64(3*testBlock); got != want {
+		t.Fatalf("CapacityBytes = %d, want %d (rounded down, never up)", got, want)
+	}
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferDefaultConfigCapacityIsExact(t *testing.T) {
+	want := DefaultConfig().MaxBufferBytes
+	b, err := newPieceBuffer(want)
+	if err != nil {
+		t.Fatalf("newPieceBuffer(%d): %v", want, err)
+	}
+	requireStats(t, b, BufferStats{CapacityBytes: want, FreeBytes: want})
+}
+
+func TestPieceBufferExactCapacityWithVariableSizes(t *testing.T) {
+	b := newTestPieceBuffer(t, 16)
+	h := b.openTorrent()
+	// Charged blocks: 1 + 3 + 5 + 7 = 16, which fills the pool exactly. The second piece is not a
+	// block multiple, so it is charged its rounded-up size.
+	lengths := []int64{testBlock, 3*testBlock - 100, 5 * testBlock, 7 * testBlock}
+	for i, length := range lengths {
+		if _, err := testPiece(h, i, length).WriteAt([]byte{1}, 0); err != nil {
+			t.Fatalf("admit piece %d (len %d): %v", i, length, err)
+		}
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: 16 * testBlock,
+		UsedBytes:     16 * testBlock,
+		ReservedBytes: 16 * testBlock,
+		Pieces:        4,
+		OpenTorrents:  1,
+	})
+	requireBufferInvariants(t, b)
+
+	if _, err := testPiece(h, 4, 1).WriteAt([]byte{1}, 0); !errors.Is(err, errBufferFull) {
+		t.Fatalf("admit beyond exact capacity: err = %v, want errBufferFull", err)
+	}
+
+	// Freeing the 3-block piece leaves exactly 3 blocks, which fits 3 blocks but not one more byte.
+	if err := h.ReleasePiece(1); err != nil {
+		t.Fatalf("ReleasePiece: %v", err)
+	}
+	if _, err := testPiece(h, 5, 3*testBlock+1).WriteAt([]byte{1}, 0); !errors.Is(err, errBufferFull) {
+		t.Fatalf("3 blocks + 1 byte in 3 free blocks: err = %v, want errBufferFull", err)
+	}
+	if _, err := testPiece(h, 5, 3*testBlock).WriteAt([]byte{1}, 0); err != nil {
+		t.Fatalf("3 blocks in 3 free blocks: %v", err)
+	}
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferOverCapBackpressureLeavesNoPartialState(t *testing.T) {
+	b := newTestPieceBuffer(t, 4)
+	h := b.openTorrent()
+	if _, err := testPiece(h, 0, 3*testBlock).WriteAt([]byte{1}, 0); err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	before := b.Stats()
+
+	pending := testPiece(h, 1, 2*testBlock)
+	if _, err := pending.WriteAt(pattern(10, 9), 0); !errors.Is(err, errBufferFull) {
+		t.Fatalf("over-cap write: err = %v, want errBufferFull", err)
+	}
+	requireStats(t, b, before)
+	if got := pending.Completion(); got.Complete {
+		t.Fatalf("rejected piece reports complete: %+v", got)
+	}
+	if _, err := pending.ReadAt(make([]byte, 1), 0); !errors.Is(err, errPieceNotBuffered) {
+		t.Fatalf("read of rejected piece: err = %v, want errPieceNotBuffered", err)
+	}
+
+	oversize := testPiece(h, 2, 5*testBlock)
+	if _, err := oversize.WriteAt([]byte{1}, 0); !errors.Is(err, errBufferFull) {
+		t.Fatalf("piece larger than pool: err = %v, want errBufferFull", err)
+	}
+	requireStats(t, b, before)
+
+	// Backpressure is recoverable once capacity is released.
+	if err := h.ReleasePiece(0); err != nil {
+		t.Fatalf("ReleasePiece: %v", err)
+	}
+	if _, err := pending.WriteAt(pattern(2*testBlock, 9), 0); err != nil {
+		t.Fatalf("write after release: %v", err)
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: 4 * testBlock,
+		UsedBytes:     2 * testBlock,
+		ReservedBytes: 2 * testBlock,
+		FreeBytes:     2 * testBlock,
+		Pieces:        1,
+		OpenTorrents:  1,
+	})
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferRejectsOutOfRangeWriteWithoutAdmission(t *testing.T) {
+	b := newTestPieceBuffer(t, 2)
+	h := b.openTorrent()
+	p := testPiece(h, 0, testBlock+10)
+
+	for _, tc := range []struct {
+		name string
+		off  int64
+		size int
+	}{
+		{"negative offset", -1, 1},
+		{"past end", testBlock + 10, 1},
+		{"spans end", testBlock + 5, 6},
+	} {
+		if _, err := p.WriteAt(make([]byte, tc.size), tc.off); !errors.Is(err, errPieceRange) {
+			t.Fatalf("%s: err = %v, want errPieceRange", tc.name, err)
+		}
+	}
+	requireStats(t, b, BufferStats{CapacityBytes: 2 * testBlock, FreeBytes: 2 * testBlock, OpenTorrents: 1})
+}
+
+func TestPieceBufferPartialWriteCleanupZeroesAndFrees(t *testing.T) {
+	b := newTestPieceBuffer(t, 4)
+	h := b.openTorrent()
+	p := testPiece(h, 0, 3*testBlock)
+
+	// A partial write across blocks 1 and 2 admits the whole piece, which is charged 3 blocks.
+	if _, err := p.WriteAt(pattern(testBlock+10, 0x5A), testBlock); err != nil {
+		t.Fatalf("partial write: %v", err)
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: 4 * testBlock,
+		UsedBytes:     3 * testBlock,
+		ReservedBytes: 3 * testBlock,
+		FreeBytes:     testBlock,
+		Pieces:        1,
+		OpenTorrents:  1,
+	})
+
+	if err := h.ReleasePiece(0); err != nil {
+		t.Fatalf("ReleasePiece of partial piece: %v", err)
+	}
+	requireStats(t, b, BufferStats{CapacityBytes: 4 * testBlock, FreeBytes: 4 * testBlock, OpenTorrents: 1})
+	requireBufferInvariants(t, b) // free blocks must be zero, so the partial bytes are gone
+
+	// Re-admitting the same index must not reveal the discarded partial data.
+	again := testPiece(h, 0, 3*testBlock)
+	if _, err := again.WriteAt([]byte{0xEE}, 0); err != nil {
+		t.Fatalf("re-admit: %v", err)
+	}
+	got := make([]byte, 3*testBlock)
+	if _, err := again.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if got[0] != 0xEE || !allZero(got[1:]) {
+		t.Fatal("re-admitted partial piece exposes data from its previous write")
+	}
+}
+
+func TestPieceBufferReusedSlotsDoNotExposeStaleData(t *testing.T) {
+	b := newTestPieceBuffer(t, 1)
+	h := b.openTorrent()
+	old := testPiece(h, 0, testBlock)
+	if _, err := old.WriteAt(pattern(testBlock, 0x77), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := h.ReleasePiece(0); err != nil {
+		t.Fatalf("ReleasePiece: %v", err)
+	}
+
+	// Only one block exists, so the new piece must reuse the old block.
+	fresh := testPiece(h, 1, testBlock/2)
+	if _, err := fresh.WriteAt(pattern(testBlock/4, 0x01), 0); err != nil {
+		t.Fatalf("admit reused slot: %v", err)
+	}
+	got := make([]byte, testBlock/2)
+	if n, err := fresh.ReadAt(got, 0); n != len(got) || err != nil {
+		t.Fatalf("ReadAt = %d, %v; want full read", n, err)
+	}
+	if !bytes.Equal(got[:testBlock/4], pattern(testBlock/4, 0x01)) {
+		t.Fatal("written bytes of reused slot are wrong")
+	}
+	if !allZero(got[testBlock/4:]) {
+		t.Fatal("unwritten bytes of reused slot expose the previous piece's data")
+	}
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferPinnedPieceCannotBeReleasedOverwrittenOrReused(t *testing.T) {
+	b := newTestPieceBuffer(t, 2)
+	h := b.openTorrent()
+	a := testPiece(h, 0, 2*testBlock)
+	want := pattern(2*testBlock, 0x11)
+	if _, err := a.WriteAt(want, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := a.MarkComplete(); err != nil {
+		t.Fatalf("MarkComplete: %v", err)
+	}
+	if _, err := a.WriteAt([]byte{0xFF}, 0); !errors.Is(err, errPieceComplete) {
+		t.Fatalf("write to complete piece: err = %v, want errPieceComplete", err)
+	}
+
+	r, err := a.NewReader()
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+	if err := h.ReleasePiece(0); !errors.Is(err, errPieceInUse) {
+		t.Fatalf("ReleasePiece while pinned: err = %v, want errPieceInUse", err)
+	}
+	if err := a.MarkNotComplete(); err != nil {
+		t.Fatalf("MarkNotComplete: %v", err)
+	}
+	if _, err := a.WriteAt([]byte{0xFF}, 0); !errors.Is(err, errPieceInUse) {
+		t.Fatalf("overwrite while pinned: err = %v, want errPieceInUse", err)
+	}
+	if _, err := testPiece(h, 1, testBlock).WriteAt([]byte{1}, 0); !errors.Is(err, errBufferFull) {
+		t.Fatalf("new piece while pinned blocks held: err = %v, want errBufferFull", err)
+	}
+	if got := b.Stats().PinnedBytes; got != 2*testBlock {
+		t.Fatalf("PinnedBytes = %d, want %d", got, 2*testBlock)
+	}
+
+	got := make([]byte, len(want))
+	if n, err := r.ReadAt(got, 0); n != len(got) || err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("pinned ReadAt = %d, %v; data intact = %v", n, err, bytes.Equal(got, want))
+	}
+
+	if err := r.Close(); err != nil {
+		t.Fatalf("reader Close: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("second reader Close: %v", err)
+	}
+	if _, err := r.ReadAt(got, 0); !errors.Is(err, errReaderClosed) {
+		t.Fatalf("ReadAt after Close: err = %v, want errReaderClosed", err)
+	}
+	if err := h.ReleasePiece(0); err != nil {
+		t.Fatalf("ReleasePiece after unpin: %v", err)
+	}
+	requireStats(t, b, BufferStats{CapacityBytes: 2 * testBlock, FreeBytes: 2 * testBlock, OpenTorrents: 1})
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferMarkCompleteAccounting(t *testing.T) {
+	b := newTestPieceBuffer(t, 2)
+	h := b.openTorrent()
+	p := testPiece(h, 0, testBlock+1)
+	if _, err := p.WriteAt(pattern(testBlock+1, 3), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: 2 * testBlock,
+		UsedBytes:     2 * testBlock,
+		ReservedBytes: 2 * testBlock,
+		Pieces:        1,
+		OpenTorrents:  1,
+	})
+	if err := p.MarkComplete(); err != nil {
+		t.Fatalf("MarkComplete: %v", err)
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: 2 * testBlock,
+		UsedBytes:     2 * testBlock,
+		FreeBytes:     0,
+		Pieces:        1,
+		OpenTorrents:  1,
+	})
+	if got := p.Completion(); got != (storage.Completion{Ok: true, Complete: true}) {
+		t.Fatalf("Completion() = %+v, want complete", got)
+	}
+	if err := p.MarkNotComplete(); err != nil {
+		t.Fatalf("MarkNotComplete: %v", err)
+	}
+	if got := p.Completion(); got != (storage.Completion{Ok: true}) {
+		t.Fatalf("Completion() after MarkNotComplete = %+v, want incomplete", got)
+	}
+	if _, err := p.WriteAt([]byte{1}, 0); err != nil {
+		t.Fatalf("write after MarkNotComplete: %v", err)
+	}
+	if err := testPiece(h, 1, testBlock).MarkComplete(); !errors.Is(err, errPieceNotBuffered) {
+		t.Fatalf("MarkComplete of absent piece: err = %v, want errPieceNotBuffered", err)
+	}
+}
+
+func TestPieceBufferTorrentsAreIsolatedAndReopenedHandlesSeeNoStaleData(t *testing.T) {
+	b := newTestPieceBuffer(t, 4)
+	h1 := b.openTorrent()
+	h2 := b.openTorrent()
+	want1 := pattern(testBlock, 1)
+	want2 := pattern(testBlock, 2)
+	if _, err := testPiece(h1, 0, testBlock).WriteAt(want1, 0); err != nil {
+		t.Fatalf("h1 write: %v", err)
+	}
+	if _, err := testPiece(h2, 0, testBlock).WriteAt(want2, 0); err != nil {
+		t.Fatalf("h2 write: %v", err)
+	}
+	for _, tc := range []struct {
+		h    *bufferTorrent
+		want []byte
+	}{{h1, want1}, {h2, want2}} {
+		got := make([]byte, testBlock)
+		if _, err := testPiece(tc.h, 0, testBlock).ReadAt(got, 0); err != nil || !bytes.Equal(got, tc.want) {
+			t.Fatalf("handle %d read wrong data (err %v)", tc.h.id, err)
+		}
+	}
+
+	impl1, impl2 := h1.Impl(), h2.Impl()
+	if impl1.Capacity == nil || impl1.Capacity != impl2.Capacity {
+		t.Fatal("handles of one pool must share the same storage.TorrentCapacity pointer")
+	}
+	if capBytes, capped := (*impl1.Capacity)(); capBytes != 4*testBlock || !capped {
+		t.Fatalf("Capacity() = %d, %v; want %d, true", capBytes, capped, 4*testBlock)
+	}
+
+	if err := h1.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// A new open of the same info hash gets a new identity and must not see h1's piece.
+	h3 := b.openTorrent()
+	if _, err := testPiece(h3, 0, testBlock).ReadAt(make([]byte, 1), 0); !errors.Is(err, errPieceNotBuffered) {
+		t.Fatalf("reopened handle read: err = %v, want errPieceNotBuffered", err)
+	}
+	if _, err := testPiece(h1, 1, testBlock).WriteAt([]byte{1}, 0); !errors.Is(err, errTorrentClosed) {
+		t.Fatalf("write through closed handle: err = %v, want errTorrentClosed", err)
+	}
+	if err := h1.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: 4 * testBlock,
+		UsedBytes:     testBlock,
+		ReservedBytes: testBlock,
+		FreeBytes:     3 * testBlock,
+		Pieces:        1,
+		OpenTorrents:  2,
+	})
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferClosedTorrentDefersPinnedRelease(t *testing.T) {
+	b := newTestPieceBuffer(t, 4)
+	h := b.openTorrent()
+	if _, err := testPiece(h, 0, testBlock).WriteAt([]byte{1}, 0); err != nil {
+		t.Fatalf("admit unpinned: %v", err)
+	}
+	pinned := testPiece(h, 1, testBlock)
+	want := pattern(testBlock, 7)
+	if _, err := pinned.WriteAt(want, 0); err != nil {
+		t.Fatalf("admit pinned: %v", err)
+	}
+	r, err := pinned.NewReader()
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: 4 * testBlock,
+		UsedBytes:     testBlock,
+		ReservedBytes: testBlock,
+		PinnedBytes:   testBlock,
+		FreeBytes:     3 * testBlock,
+		Pieces:        1,
+	})
+	if _, err := testPiece(h, 2, testBlock).NewReader(); !errors.Is(err, errTorrentClosed) {
+		t.Fatalf("NewReader on closed handle: err = %v, want errTorrentClosed", err)
+	}
+
+	got := make([]byte, testBlock)
+	if n, err := r.ReadAt(got, 0); n != len(got) || err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("in-flight ReadAt after handle Close = %d, %v", n, err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("reader Close: %v", err)
+	}
+	requireStats(t, b, BufferStats{CapacityBytes: 4 * testBlock, FreeBytes: 4 * testBlock})
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferReadAtBoundsAndEOF(t *testing.T) {
+	b := newTestPieceBuffer(t, 1)
+	h := b.openTorrent()
+	p := testPiece(h, 0, 10)
+	if _, err := p.WriteAt([]byte("0123456789"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got := make([]byte, 6)
+	n, err := p.ReadAt(got, 6)
+	if n != 4 || err != io.EOF || string(got[:n]) != "6789" {
+		t.Fatalf("ReadAt(off 6) = %d, %v, %q; want 4, EOF, \"6789\"", n, err, got[:n])
+	}
+	if n, err := p.ReadAt(got, 10); n != 0 || err != io.EOF {
+		t.Fatalf("ReadAt(off 10) = %d, %v; want 0, EOF", n, err)
+	}
+	if _, err := p.ReadAt(got, -1); !errors.Is(err, errPieceRange) {
+		t.Fatalf("ReadAt(off -1): err = %v, want errPieceRange", err)
+	}
+}
+
+func TestPieceBufferConcurrentReadersAndRelease(t *testing.T) {
+	b := newTestPieceBuffer(t, 4)
+	h := b.openTorrent()
+	p := testPiece(h, 0, 2*testBlock)
+	want := pattern(2*testBlock, 0x3C)
+	if _, err := p.WriteAt(want, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	const readers, rounds = 8, 200
+	errs := make(chan error, readers+1)
+	var wg sync.WaitGroup
+	for range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := make([]byte, len(want))
+			for range rounds {
+				r, err := p.NewReader()
+				if errors.Is(err, errPieceNotBuffered) {
+					return // the releaser has won
+				}
+				if err != nil {
+					errs <- fmt.Errorf("NewReader: %w", err)
+					return
+				}
+				n, err := r.ReadAt(got, 0)
+				if n != len(got) || err != nil || !bytes.Equal(got, want) {
+					_ = r.Close()
+					errs <- fmt.Errorf("reader saw n=%d err=%v or corrupted data", n, err)
+					return
+				}
+				if err := r.Close(); err != nil {
+					errs <- fmt.Errorf("reader Close: %w", err)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			err := h.ReleasePiece(0)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, errPieceInUse) {
+				errs <- fmt.Errorf("ReleasePiece: %w", err)
+				return
+			}
+			runtime.Gosched()
+		}
+		// The released blocks are reused while late readers are still running. This must not
+		// corrupt anything they hold, because no reader can hold a released piece.
+		reuse := testPiece(h, 1, 2*testBlock)
+		if _, err := reuse.WriteAt(pattern(2*testBlock, 0xF0), 0); err != nil {
+			errs <- fmt.Errorf("reuse write: %w", err)
+		}
+	}()
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if t.Failed() {
+		return
+	}
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferConcurrentAdmissionNeverExceedsCapacity(t *testing.T) {
+	const capacityBlocks, goroutines = 8, 32
+	b := newTestPieceBuffer(t, capacityBlocks)
+	h := b.openTorrent()
+
+	var admitted atomic.Int64
+	errs := make(chan error, goroutines)
+	var wg sync.WaitGroup
+	for i := range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := testPiece(h, i, testBlock).WriteAt([]byte{byte(i)}, 0)
+			switch {
+			case err == nil:
+				admitted.Add(1)
+			case !errors.Is(err, errBufferFull):
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("unexpected admission error: %v", err)
+	}
+	if got := admitted.Load(); got != capacityBlocks {
+		t.Fatalf("admitted %d pieces, want exactly %d", got, capacityBlocks)
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: capacityBlocks * testBlock,
+		UsedBytes:     capacityBlocks * testBlock,
+		ReservedBytes: capacityBlocks * testBlock,
+		Pieces:        capacityBlocks,
+		OpenTorrents:  1,
+	})
+	requireBufferInvariants(t, b)
+}
+
+func TestPieceBufferLibraryStorageRoundTrip(t *testing.T) {
+	const pieceLength = 2 * testBlock
+	info := &metainfo.Info{
+		Name:        "round-trip",
+		PieceLength: pieceLength,
+		Length:      pieceLength + 100,
+		Pieces:      make([]byte, 2*metainfo.HashSize),
+	}
+	b := newTestPieceBuffer(t, 4)
+
+	client := storage.NewClient(b)
+	tor, err := client.OpenTorrent(context.Background(), info, metainfo.Hash{})
+	if err != nil {
+		t.Fatalf("OpenTorrent: %v", err)
+	}
+	piece := tor.Piece(info.Piece(0))
+	want := pattern(pieceLength, 0x42)
+	if _, err := piece.WriteAt(want[:testBlock], 0); err != nil {
+		t.Fatalf("library WriteAt: %v", err)
+	}
+	if _, err := piece.WriteAt(want[testBlock:], testBlock); err != nil {
+		t.Fatalf("library WriteAt second chunk: %v", err)
+	}
+	if err := piece.MarkComplete(); err != nil {
+		t.Fatalf("MarkComplete: %v", err)
+	}
+
+	// Upload path: storage.Piece.WriteTo pins the piece through PieceReaderer.
+	var upload bytes.Buffer
+	if _, err := piece.WriteTo(&upload); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	if !bytes.Equal(upload.Bytes(), want) {
+		t.Fatal("upload bytes differ from written piece")
+	}
+	if got := b.Stats().PinnedBytes; got != 0 {
+		t.Fatalf("PinnedBytes after upload = %d, want 0", got)
+	}
+
+	// Closing the torrent through the library frees its storage.
+	if err := tor.Close(); err != nil {
+		t.Fatalf("library Close: %v", err)
+	}
+	requireStats(t, b, BufferStats{CapacityBytes: 4 * testBlock, FreeBytes: 4 * testBlock})
+	requireBufferInvariants(t, b)
+}
+
+func allZero(p []byte) bool {
+	for _, c := range p {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
