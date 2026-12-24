@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"net"
-	"net/http"
 	"os"
 	"reflect"
 	"strings"
@@ -41,7 +40,7 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
-	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "torrent client", "torrent registry"}; !reflect.DeepEqual(got, want) {
+	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "torrent client", "torrent registry", "control api listener", "control api"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("registered resources = %v, want acquisition order %v", got, want)
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
@@ -51,35 +50,18 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 
 	// A registered session must be dropped by Close, with its storage handle.
 	infoHash := testInfoHash(0xA1)
-	if _, _, err := a.registry.Register(infoHash, [][]string{{"https://tracker.example/announce"}}); err != nil {
+	if _, _, err := a.registry.Register(infoHash, [][]string{{"https://tracker.example/announce"}}, testLeaseDuration); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 	if got := a.buffer.Stats().OpenTorrents; got != 1 {
 		t.Fatalf("buffer open handles before Close = %d, want 1", got)
 	}
 
-	// Stand in for a future HTTP listener: register it the way later steps will.
-	apiAddr := freeLoopbackAddr(t)
-	apiListener, err := net.Listen("tcp", apiAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &http.Server{Handler: http.NotFoundHandler()}
-	serveDone := make(chan error, 1)
-	go func() { serveDone <- srv.Serve(apiListener) }()
-	a.lifecycle.addHTTPServer("api stand-in", srv)
+	apiAddr := cfg.ControlAPIListenAddr
 	waitForListener(t, apiAddr)
 
 	if errs := a.Close(); len(errs) != 0 {
 		t.Fatalf("Close() = %v, want no errors", errs)
-	}
-	select {
-	case err := <-serveDone:
-		if err != http.ErrServerClosed {
-			t.Fatalf("HTTP Serve returned %v, want http.ErrServerClosed", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("HTTP server was not shut down")
 	}
 	requireNotListening(t, cfg.BitTorrentListenAddr)
 	requireNotListening(t, apiAddr)
@@ -102,6 +84,53 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	if errs := a.Close(); errs != nil {
 		t.Fatalf("second Close() = %v, want nil", errs)
 	}
+}
+
+func TestStartAppAPIListenFailureReleasesResources(t *testing.T) {
+	root := t.TempDir()
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	cfg := testConfig(t)
+	cfg.ControlAPIListenAddr = occupied.Addr().String()
+	btAddr := cfg.BitTorrentListenAddr
+
+	if _, err := startApp(cfg, root); err == nil || !strings.Contains(err.Error(), "listen on") {
+		t.Fatalf("startApp error = %v, want control API listen failure", err)
+	}
+	requireEmptyDir(t, root)
+	requireNotListening(t, btAddr)
+}
+
+func TestAPIServeFailureStopsApp(t *testing.T) {
+	root := t.TempDir()
+	cfg := testConfig(t)
+	a, err := startApp(cfg, root)
+	if err != nil {
+		t.Fatalf("startApp: %v", err)
+	}
+	waitForListener(t, cfg.ControlAPIListenAddr)
+
+	// Closing the listener out from under Serve is an unexpected failure, not a shutdown.
+	if err := a.apiListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.wait(context.Background()) }()
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "control api") {
+			t.Fatalf("wait() = %v, want control API failure", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait did not return after control API failure")
+	}
+	requireNotListening(t, cfg.BitTorrentListenAddr)
+	requireNotListening(t, cfg.ControlAPIListenAddr)
+	requireEmptyDir(t, root)
 }
 
 func TestStartAppRequiresExplicitListenAddresses(t *testing.T) {
@@ -171,11 +200,11 @@ func TestRunClosesResourcesWhenContextCancelled(t *testing.T) {
 func TestRunRejectsInvalidConfigBeforeStarting(t *testing.T) {
 	root := t.TempDir()
 	cfg := testConfig(t)
-	cfg.LeaseDuration = 0
+	cfg.MaxActiveTorrents = 0
 
 	err := run(context.Background(), cfg, root)
-	if err == nil || !strings.Contains(err.Error(), "-lease-duration") {
-		t.Fatalf("run() = %v, want -lease-duration validation error", err)
+	if err == nil || !strings.Contains(err.Error(), "-max-torrents") {
+		t.Fatalf("run() = %v, want -max-torrents validation error", err)
 	}
 	requireEmptyDir(t, root)
 }

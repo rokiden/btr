@@ -15,6 +15,9 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 )
 
+// testLeaseDuration is the lease granted by fixtures that do not configure their own.
+const testLeaseDuration = 5 * time.Minute
+
 // testInfoHash returns a valid v1 hash whose bytes are all fill.
 func testInfoHash(fill byte) metainfo.Hash {
 	var h metainfo.Hash
@@ -49,7 +52,7 @@ func newRegistryFixture(t *testing.T, blocks, maxTorrents int) *registryFixture 
 
 func (f *registryFixture) register(t *testing.T, infoHash metainfo.Hash, trackers [][]string) *torrentSession {
 	t.Helper()
-	s, _, err := f.registry.Register(infoHash, trackers)
+	s, _, err := f.registry.Register(infoHash, trackers, testLeaseDuration)
 	if err != nil {
 		t.Fatalf("Register(%x): %v", infoHash, err)
 	}
@@ -138,9 +141,9 @@ func TestRegisterCreatesMetadataLessSession(t *testing.T) {
 	infoHash := testInfoHash(0x41)
 	trackers := [][]string{{"https://tracker.example/announce"}, {"udp://backup.example:6969"}}
 
-	s, created, err := f.registry.Register(infoHash, trackers)
-	if err != nil || !created {
-		t.Fatalf("Register = created %t, err %v; want created", created, err)
+	s, reg, err := f.registry.Register(infoHash, trackers, testLeaseDuration)
+	if err != nil || !reg.created {
+		t.Fatalf("Register = created %t, err %v; want created", reg.created, err)
 	}
 	if s.torrent.InfoHash() != infoHash {
 		t.Fatalf("torrent hash = %x, want %x", s.torrent.InfoHash(), infoHash)
@@ -167,7 +170,7 @@ func TestRegisterRejectsInvalidTrackersWithoutSession(t *testing.T) {
 	f := newRegistryFixture(t, 4, 2)
 	infoHash := testInfoHash(0x42)
 
-	if _, _, err := f.registry.Register(infoHash, [][]string{{"ftp://tracker.example/x"}}); err == nil {
+	if _, _, err := f.registry.Register(infoHash, [][]string{{"ftp://tracker.example/x"}}, testLeaseDuration); err == nil {
 		t.Fatal("Register accepted an unsupported tracker scheme")
 	}
 	if f.registry.Contains(infoHash) || f.registry.Len() != 0 {
@@ -187,7 +190,7 @@ func TestRegisterRejectsZeroHashBeforeAcquiringResources(t *testing.T) {
 	)
 	func() {
 		defer func() { panicked = recover() }()
-		_, _, err = f.registry.Register(metainfo.Hash{}, [][]string{{"https://tracker.example/announce"}})
+		_, _, err = f.registry.Register(metainfo.Hash{}, [][]string{{"https://tracker.example/announce"}}, testLeaseDuration)
 	}()
 	if panicked != nil {
 		t.Fatalf("Register(zero hash) panicked: %v", panicked)
@@ -218,11 +221,11 @@ func TestRepeatedRegisterIsIdempotentAndReplacesTrackers(t *testing.T) {
 	}
 	before := f.buffer.Stats()
 
-	second, created, err := f.registry.Register(infoHash, [][]string{{"https://new.example/announce"}, {"udp://new.example:6969"}})
+	second, reg, err := f.registry.Register(infoHash, [][]string{{"https://new.example/announce"}, {"udp://new.example:6969"}}, testLeaseDuration)
 	if err != nil {
 		t.Fatalf("repeated Register: %v", err)
 	}
-	if created {
+	if reg.created {
 		t.Fatal("repeated Register reported created")
 	}
 	if second != first || second.torrent != first.torrent || second.storage != first.storage {
@@ -242,10 +245,10 @@ func TestRepeatedRegisterIsIdempotentAndReplacesTrackers(t *testing.T) {
 	requireTrackers(t, second, [][]string{{"https://new.example/announce"}, {"udp://new.example:6969"}})
 
 	// An identical repeat changes nothing; an empty list removes every tracker.
-	if _, created, err := f.registry.Register(infoHash, [][]string{{"https://new.example/announce"}, {"udp://new.example:6969"}}); err != nil || created {
-		t.Fatalf("identical repeat = created %t, err %v", created, err)
+	if _, reg, err := f.registry.Register(infoHash, [][]string{{"https://new.example/announce"}, {"udp://new.example:6969"}}, testLeaseDuration); err != nil || reg.created {
+		t.Fatalf("identical repeat = created %t, err %v", reg.created, err)
 	}
-	if _, _, err := f.registry.Register(infoHash, nil); err != nil {
+	if _, _, err := f.registry.Register(infoHash, nil, testLeaseDuration); err != nil {
 		t.Fatalf("clearing trackers: %v", err)
 	}
 	requireTrackers(t, second, nil)
@@ -262,7 +265,7 @@ func TestMaxActiveTorrentsLimit(t *testing.T) {
 	f.register(t, a, nil)
 	f.register(t, b, nil)
 
-	if _, _, err := f.registry.Register(c, nil); !errors.Is(err, errTooManyTorrents) {
+	if _, _, err := f.registry.Register(c, nil, testLeaseDuration); !errors.Is(err, errTooManyTorrents) {
 		t.Fatalf("third Register error = %v, want errTooManyTorrents", err)
 	}
 	if f.registry.Contains(c) {
@@ -273,8 +276,8 @@ func TestMaxActiveTorrentsLimit(t *testing.T) {
 	}
 
 	// Updating an existing session is not a new active torrent, so it works at the limit.
-	if _, created, err := f.registry.Register(a, [][]string{{"https://tracker.example/announce"}}); err != nil || created {
-		t.Fatalf("update at limit = created %t, err %v", created, err)
+	if _, reg, err := f.registry.Register(a, [][]string{{"https://tracker.example/announce"}}, testLeaseDuration); err != nil || reg.created {
+		t.Fatalf("update at limit = created %t, err %v", reg.created, err)
 	}
 
 	if !f.registry.Drop(b) {
@@ -357,7 +360,7 @@ func TestRegistryCloseDropsSessionsAndRejectsRegistration(t *testing.T) {
 	if got := f.buffer.Stats(); got.OpenTorrents != 0 || got.UsedBytes != 0 {
 		t.Fatalf("stats after Close = %+v; want no handles or pieces", got)
 	}
-	if _, _, err := f.registry.Register(testInfoHash(0x82), nil); !errors.Is(err, errRegistryClosed) {
+	if _, _, err := f.registry.Register(testInfoHash(0x82), nil, testLeaseDuration); !errors.Is(err, errRegistryClosed) {
 		t.Fatalf("Register after Close error = %v, want errRegistryClosed", err)
 	}
 }
@@ -430,5 +433,45 @@ func TestMetadataLessSessionIsDroppedByRegistryClose(t *testing.T) {
 	case <-s.torrent.Closed():
 	case <-time.After(5 * time.Second):
 		t.Fatal("metadata-less torrent stayed open after registry Close")
+	}
+}
+
+// TestRegisterGrantsAndRenewsLeaseFromRequest checks that each call's lease is measured from now with
+// the requested duration, that a renewal may change the duration, and that a non-positive lease is
+// rejected before any session is created.
+func TestRegisterGrantsAndRenewsLeaseFromRequest(t *testing.T) {
+	f := newRegistryFixture(t, 4, 2)
+	now := time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)
+	f.registry.now = func() time.Time { return now }
+	h := testInfoHash(0x95)
+
+	s, reg, err := f.registry.Register(h, nil, time.Minute)
+	if err != nil || !reg.created || reg.lease != time.Minute || !reg.leaseExpires.Equal(now.Add(time.Minute)) {
+		t.Fatalf("create = %+v, err %v; want lease 1m expiring at %s", reg, err, now.Add(time.Minute))
+	}
+
+	now = now.Add(30 * time.Second)
+	trackers := [][]string{{"https://renew.example/announce"}}
+	again, reg, err := f.registry.Register(h, trackers, 2*time.Hour)
+	if err != nil || reg.created || again != s {
+		t.Fatalf("renew = created %t, err %v, same session %t", reg.created, err, again == s)
+	}
+	if reg.lease != 2*time.Hour || !reg.leaseExpires.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("renewed registration = %+v, want lease 2h expiring at %s", reg, now.Add(2*time.Hour))
+	}
+	if !reflect.DeepEqual(reg.trackers, trackers) {
+		t.Fatalf("registration trackers = %v, want %v", reg.trackers, trackers)
+	}
+	if got := sessionLease(s); !got.Equal(now.Add(2 * time.Hour)) {
+		t.Fatalf("session deadline = %s, want %s", got, now.Add(2*time.Hour))
+	}
+
+	for _, lease := range []time.Duration{0, -time.Second} {
+		if _, _, err := f.registry.Register(testInfoHash(0x96), nil, lease); err == nil {
+			t.Fatalf("Register with lease %s succeeded, want error", lease)
+		}
+	}
+	if f.registry.Contains(testInfoHash(0x96)) || f.registry.Len() != 1 {
+		t.Fatalf("rejected lease left sessions: Len = %d", f.registry.Len())
 	}
 }

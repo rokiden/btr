@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/url"
 	"sync"
+	"time"
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -30,61 +31,80 @@ type torrentRegistry struct {
 	client      *torrent.Client
 	buffer      *pieceBuffer
 	maxTorrents int
-	sessions    map[metainfo.Hash]*torrentSession
-	closed      bool
+	// now is the lease clock. It is time.Now outside tests.
+	now      func() time.Time
+	sessions map[metainfo.Hash]*torrentSession
+	closed   bool
+}
+
+// registration is the session state that one successful Register call produced. It is captured under
+// the registry mutex, so it never mixes the tracker list or deadline of different calls.
+type registration struct {
+	created      bool
+	trackers     [][]string
+	lease        time.Duration
+	leaseExpires time.Time
 }
 
 // torrentSession is one registered torrent. infoHash, torrent, and storage are fixed for its lifetime.
-// trackers is guarded by the registry mutex.
+// trackers and leaseExpires are guarded by the registry mutex.
 type torrentSession struct {
-	registry *torrentRegistry
-	infoHash metainfo.Hash
-	torrent  *torrent.Torrent
-	storage  *bufferTorrent
-	trackers [][]string
+	registry     *torrentRegistry
+	infoHash     metainfo.Hash
+	torrent      *torrent.Torrent
+	storage      *bufferTorrent
+	trackers     [][]string
+	leaseExpires time.Time
 }
 
+// newTorrentRegistry returns a registry that holds at most maxTorrents sessions.
 func newTorrentRegistry(client *torrent.Client, buffer *pieceBuffer, maxTorrents int) *torrentRegistry {
 	return &torrentRegistry{
 		client:      client,
 		buffer:      buffer,
 		maxTorrents: maxTorrents,
+		now:         time.Now,
 		sessions:    make(map[metainfo.Hash]*torrentSession),
 	}
 }
 
-// Register creates a metadata-less session for infoHash, or updates the tracker list of the existing
-// session. created reports whether a session was created. An update keeps the session, its torrent,
-// its storage handle, and its pieces. Trackers form the complete list: each call replaces the previous
-// list, and an empty list removes all trackers.
-func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string) (s *torrentSession, created bool, err error) {
+// Register creates a metadata-less session for infoHash, or updates the existing session. Trackers form
+// the complete list: each call replaces the previous list, and an empty list removes all trackers. Every
+// successful call grants a lease of lease from now, renewing the deadline of an existing session. An
+// update keeps the session, its torrent, its storage handle, and its pieces. The returned registration
+// is the state this call left behind, captured under the registry mutex.
+func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string, lease time.Duration) (*torrentSession, registration, error) {
 	// The zero hash is not a valid torrent. The client panics on it, so reject it before any
 	// resource is acquired.
 	if infoHash.IsZero() {
-		return nil, false, errors.New("info hash must not be all zero")
+		return nil, registration{}, errors.New("info hash must not be all zero")
+	}
+	if lease <= 0 {
+		return nil, registration{}, fmt.Errorf("lease must be positive, got %s", lease)
 	}
 	if err := validateTrackers(trackers); err != nil {
-		return nil, false, err
+		return nil, registration{}, err
 	}
 	trackers = cloneTrackers(trackers)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return nil, false, errRegistryClosed
+		return nil, registration{}, errRegistryClosed
 	}
 	if existing, ok := r.sessions[infoHash]; ok {
 		existing.torrent.ModifyTrackers(trackers)
 		existing.trackers = trackers
-		return existing, false, nil
+		existing.leaseExpires = r.now().Add(lease)
+		return existing, existing.registrationLocked(false, lease), nil
 	}
 	if len(r.sessions) >= r.maxTorrents {
-		return nil, false, fmt.Errorf("%w: %d of %d in use", errTooManyTorrents, len(r.sessions), r.maxTorrents)
+		return nil, registration{}, fmt.Errorf("%w: %d of %d in use", errTooManyTorrents, len(r.sessions), r.maxTorrents)
 	}
 
 	handle, err := r.buffer.openTorrent()
 	if err != nil {
-		return nil, false, err
+		return nil, registration{}, err
 	}
 	t, isNew := r.client.AddTorrentOpt(torrent.AddTorrentOpts{
 		InfoHash:             infoHash,
@@ -96,7 +116,7 @@ func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string) 
 		// Only the registry creates torrents, so this means the client holds a torrent the registry
 		// does not own. Refuse rather than adopt it.
 		handle.Close()
-		return nil, false, fmt.Errorf("torrent %x already exists outside the registry", infoHash)
+		return nil, registration{}, fmt.Errorf("torrent %x already exists outside the registry", infoHash)
 	}
 	// The default write-error handler disables data download. Writes can fail because the buffer is
 	// full, which is recoverable, so the handler only logs. Scheduling and recovery belong to Step 11.
@@ -105,17 +125,18 @@ func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string) 
 	})
 	t.ModifyTrackers(trackers)
 
-	s = &torrentSession{
-		registry: r,
-		infoHash: infoHash,
-		torrent:  t,
-		storage:  handle,
-		trackers: trackers,
+	s := &torrentSession{
+		registry:     r,
+		infoHash:     infoHash,
+		torrent:      t,
+		storage:      handle,
+		trackers:     trackers,
+		leaseExpires: r.now().Add(lease),
 	}
 	r.sessions[infoHash] = s
 	go r.watchMetadata(s)
-	log.Printf("torrent session registered: hash=%x active=%d/%d", infoHash, len(r.sessions), r.maxTorrents)
-	return s, true, nil
+	log.Printf("torrent session registered: hash=%x active=%d/%d lease=%s", infoHash, len(r.sessions), r.maxTorrents, lease)
+	return s, s.registrationLocked(true, lease), nil
 }
 
 // Lookup returns the session for infoHash, if one is registered.
@@ -171,6 +192,17 @@ func (s *torrentSession) Trackers() [][]string {
 	s.registry.mu.Lock()
 	defer s.registry.mu.Unlock()
 	return cloneTrackers(s.trackers)
+}
+
+// registrationLocked returns the registration that the current state of s represents. The caller holds
+// the registry mutex.
+func (s *torrentSession) registrationLocked(created bool, lease time.Duration) registration {
+	return registration{
+		created:      created,
+		trackers:     cloneTrackers(s.trackers),
+		lease:        lease,
+		leaseExpires: s.leaseExpires,
+	}
 }
 
 // removeLocked unlinks s and drops its torrent. The torrent's own close also closes the storage

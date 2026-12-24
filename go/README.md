@@ -33,7 +33,84 @@ For the current host-network test, the host has `10.89.0.1` on the same network 
 
 `run.sh` builds the relay into a temporary directory under `BTR_TMP_ROOT` (default `/tmp`) and removes it on exit. SIGINT, SIGTERM, and SIGHUP sent to `run.sh` are forwarded to the relay for a clean shutdown.
 
-Registration is the only way to create a torrent. The control API that performs it is not implemented yet (PLAN.md Step 5), so until then every incoming handshake is rejected and no torrent is created. Sessions are created by the internal registry (`torrent_registry.go`) with a fixed-capacity piece buffer, a tracker list, `-max-torrents` enforcement, and data upload and download disabled. Restrict the port with a firewall to the master peer as well; the CIDR allowlist is not a replacement for firewalling.
+Registration is the only way to create a torrent: the control API below, through the internal registry (`torrent_registry.go`). Sessions get a fixed-capacity piece buffer, a tracker list, `-max-torrents` enforcement, and data upload and download disabled. An incoming handshake never creates a session; a handshake for an unregistered hash is closed. Restrict the BitTorrent port with a firewall to the master peer as well; the CIDR allowlist is not a replacement for firewalling.
+
+## Control API
+
+The API listens on `-api-listen` only. It has one endpoint, `PUT /torrents/<hash>`, with no version prefix and no `DELETE`. There is no token: any request whose remote IP is not in `-allow` gets `403` before the path or method is checked. Restrict the API port with a firewall as well.
+
+### Request
+
+`PUT /torrents/<hash>` with `Content-Type: application/json`. Any other media type, including a missing header, is rejected with `415`.
+
+`<hash>` is a 40-character hex SHA-1 v1 info hash; hex case is not significant. The body is one JSON object with two required fields:
+
+```json
+{
+  "trackers": [["https://tracker.example/announce"], ["udp://tracker2.example:6969"]],
+  "lease_seconds": 300
+}
+```
+
+- `trackers`: the complete tracker list as tiers. `[]` is an explicit empty list and removes every tracker. Each tier is a list of URLs; only `http`, `https`, and `udp` are accepted. Empty tiers are allowed. `null` or a missing field is rejected.
+- `lease_seconds`: the lease this request grants, in seconds. It must be a positive JSON integer. `null`, a missing field, zero, a negative value, a fraction or exponent, a quoted number, or a value above `9223372036` (the largest whole number of seconds that fits Go's `time.Duration`) is rejected. Every successful request sets the lease to now plus this value, so a renewal may change the duration.
+- No other fields are accepted. The body is limited to 65536 bytes, must be a single JSON object, and must not have trailing data.
+
+### Response
+
+Success returns the session state as this request left it. `lease_seconds` echoes the granted duration, and `lease_expires_at` is the server-clock deadline (now plus `lease_seconds`).
+
+```json
+{
+  "info_hash": "0123456789abcdef0123456789abcdef01234567",
+  "created": true,
+  "trackers": [["https://tracker.example/announce"], ["udp://tracker2.example:6969"]],
+  "lease_seconds": 300,
+  "lease_expires_at": "2026-12-24T07:50:35.412137694Z"
+}
+```
+
+Errors return `{"error": "<message>"}` with `Content-Type: application/json`.
+
+| Status | Meaning |
+| --- | --- |
+| `201 Created` | New session registered. `created` is `true`. |
+| `200 OK` | Existing session updated and/or lease renewed. `created` is `false`. |
+| `400 Bad Request` | Invalid hash; malformed, unknown-field, trailing-data, or missing-field body; invalid `lease_seconds`; invalid tracker URL. |
+| `403 Forbidden` | Source IP is not in `-allow`. Checked before the path, method, or body. |
+| `404 Not Found` | Path is not `/torrents/<hash>`. |
+| `405 Method Not Allowed` | Method other than `PUT`; the response has `Allow: PUT`. |
+| `413 Content Too Large` | Body exceeds 65536 bytes. |
+| `415 Unsupported Media Type` | `Content-Type` is missing or is not `application/json` (parameters such as `charset` are allowed). |
+| `503 Service Unavailable` | `-max-torrents` active sessions already exist for a new hash, or the server is shutting down. Updates to existing sessions still succeed at the limit. |
+| `500 Internal Server Error` | Unexpected registration failure. |
+
+A rejected request changes nothing: it creates no session, does not change trackers, and does not renew the lease.
+
+### Idempotency and renewal
+
+- A repeated `PUT` with the same or a different body is safe. It returns `200`, keeps the session, its torrent, its buffered pieces, and its peer connections, replaces the tracker list, and sets the lease to now plus the request's `lease_seconds`.
+- Renew by repeating the `PUT` before `lease_expires_at`. Schedule renewals from that deadline with margin, because it is the VPS clock.
+- Concurrent `PUT`s for the same hash are serialized: exactly one creates the session (`201`) and the others update it (`200`). Each response reports the state its own request produced.
+- Stopping a relay is done by stopping renewals. Lease expiry (teardown when a lease lapses) is implemented in PLAN.md Step 6; until then sessions remain until the process exits or they are dropped internally.
+
+### Controller ordering (required)
+
+**The home controller must wait for a `2xx` response from this `PUT` before asking qBittorrent to `addPeers` for the VPS.** Call `addPeers` only after `201` or `200`. On any other status, a timeout, or a connection error, do not call `addPeers`; retry the `PUT` instead. Until registration succeeds, the VPS rejects the connection for that hash.
+
+### Examples
+
+```sh
+H=0123456789abcdef0123456789abcdef01234567
+curl -sS -i -X PUT -H 'Content-Type: application/json' \
+  --data '{"trackers":[["https://tracker.example/announce"]],"lease_seconds":300}' \
+  http://10.89.0.1:51414/torrents/$H
+
+# Retry or renewal: the same request again returns 200 and renews the lease.
+curl -sS -X PUT -H 'Content-Type: application/json' \
+  --data '{"trackers":[["https://tracker.example/announce"]],"lease_seconds":300}' \
+  http://10.89.0.1:51414/torrents/$H
+```
 
 Connection lifecycle, peer IDs, reserved bits, extension-handshake capabilities, registration, and close events are logged by default. With `-wire-debug`, BITFIELD messages include the piece count, have/missing ranges, and normalized bitmap hex. If metadata has not arrived yet, the raw bitmap is logged first and the piece-aware summary is logged once metadata becomes available. Other peer-wire messages log their type and sizes without payload contents. `-debug` enables anacrolix's internal debug output, which may include torrent names or metadata-derived text.
 

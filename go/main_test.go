@@ -57,7 +57,13 @@ func newHandshakeFixture(t *testing.T) *handshakeFixture {
 // dialHandshake sends a plaintext handshake for infoHash and returns the connection.
 func (f *handshakeFixture) dialHandshake(t *testing.T, infoHash metainfo.Hash) net.Conn {
 	t.Helper()
-	peer, err := net.DialTimeout("tcp", f.addr, time.Second)
+	return dialPlaintextHandshake(t, f.addr, infoHash)
+}
+
+// dialPlaintextHandshake connects to addr and sends a plaintext handshake for infoHash.
+func dialPlaintextHandshake(t *testing.T, addr string, infoHash metainfo.Hash) net.Conn {
+	t.Helper()
+	peer, err := net.DialTimeout("tcp", addr, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,9 +87,9 @@ func (f *handshakeFixture) dialHandshake(t *testing.T, infoHash metainfo.Hash) n
 func TestRegisteredHashIsReplayedToClient(t *testing.T) {
 	f := newHandshakeFixture(t)
 	infoHash := testInfoHash(0x11)
-	session, created, err := f.registry.Register(infoHash, nil)
-	if err != nil || !created {
-		t.Fatalf("Register = created %t, err %v; want created", created, err)
+	session, reg, err := f.registry.Register(infoHash, nil, testLeaseDuration)
+	if err != nil || !reg.created {
+		t.Fatalf("Register = created %t, err %v; want created", reg.created, err)
 	}
 
 	peer := f.dialHandshake(t, infoHash)
@@ -126,7 +132,7 @@ func TestUnregisteredHashIsRejectedWithoutTorrent(t *testing.T) {
 func TestDroppedHashIsRejectedAfterDrop(t *testing.T) {
 	f := newHandshakeFixture(t)
 	infoHash := testInfoHash(0x33)
-	if _, _, err := f.registry.Register(infoHash, nil); err != nil {
+	if _, _, err := f.registry.Register(infoHash, nil, testLeaseDuration); err != nil {
 		t.Fatal(err)
 	}
 	if !f.registry.Drop(infoHash) {

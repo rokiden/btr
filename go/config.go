@@ -17,13 +17,13 @@ const (
 	defaultMaxActiveTorrents         = 8
 	defaultHandshakeTimeout          = 5 * time.Second
 	defaultMaxBufferBytes            = 256 << 20 // 256 MiB
-	defaultLeaseDuration             = 5 * time.Minute
-	defaultGlobalDownloadBytesPerSec = 25 << 20 // 25 MiB/s public download cap
-	defaultGlobalUploadBytesPerSec   = 50 << 20 // 50 MiB/s master upload cap
+	defaultGlobalDownloadBytesPerSec = 25 << 20  // 25 MiB/s public download cap
+	defaultGlobalUploadBytesPerSec   = 50 << 20  // 50 MiB/s master upload cap
 )
 
-// Config holds validated application settings. Fields for the control API, metrics, buffer, lease,
-// and global rate limits are accepted and validated but not yet acted on.
+// Config holds validated application settings. Fields for the metrics listener and global rate limits
+// are accepted and validated but not yet acted on. Lease durations are not configured here: each
+// control API request supplies its own.
 type Config struct {
 	BitTorrentListenAddr      string
 	ControlAPIListenAddr      string
@@ -32,7 +32,6 @@ type Config struct {
 	MaxActiveTorrents         int
 	HandshakeTimeout          time.Duration
 	MaxBufferBytes            int64
-	LeaseDuration             time.Duration
 	GlobalDownloadBytesPerSec int64
 	GlobalUploadBytesPerSec   int64
 	ClientDebug               bool
@@ -41,8 +40,8 @@ type Config struct {
 
 // DefaultConfig returns the default configuration. BitTorrentListenAddr and ControlAPIListenAddr have
 // no default: they are left empty and Validate reports them as required. The metrics listener defaults
-// to loopback, the master allowlist defaults to loopback, and the buffer, lease, and global limits
-// follow the recommended profile in the longer research document.
+// to loopback, the master allowlist defaults to loopback, and the buffer and global limits follow the
+// recommended profile in the longer research document.
 func DefaultConfig() Config {
 	masters, err := parseCIDRs(defaultMasterAllowlist)
 	if err != nil {
@@ -54,7 +53,6 @@ func DefaultConfig() Config {
 		MaxActiveTorrents:         defaultMaxActiveTorrents,
 		HandshakeTimeout:          defaultHandshakeTimeout,
 		MaxBufferBytes:            defaultMaxBufferBytes,
-		LeaseDuration:             defaultLeaseDuration,
 		GlobalDownloadBytesPerSec: defaultGlobalDownloadBytesPerSec,
 		GlobalUploadBytesPerSec:   defaultGlobalUploadBytesPerSec,
 	}
@@ -83,7 +81,6 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 	fs.IntVar(&cfg.MaxActiveTorrents, "max-torrents", cfg.MaxActiveTorrents, "maximum active torrents")
 	fs.DurationVar(&cfg.HandshakeTimeout, "handshake-timeout", cfg.HandshakeTimeout, "maximum time to inspect an incoming handshake")
 	fs.Int64Var(&cfg.MaxBufferBytes, "max-buffer-bytes", cfg.MaxBufferBytes, "hard cap on piece buffer bytes across all torrents")
-	fs.DurationVar(&cfg.LeaseDuration, "lease-duration", cfg.LeaseDuration, "torrent lease duration granted by each registration")
 	fs.Int64Var(&cfg.GlobalDownloadBytesPerSec, "global-download-bytes-per-sec", cfg.GlobalDownloadBytesPerSec, "global peer download limit, shared by master and swarm peers")
 	fs.Int64Var(&cfg.GlobalUploadBytesPerSec, "global-upload-bytes-per-sec", cfg.GlobalUploadBytesPerSec, "global upload limit for piece data sent to masters")
 	fs.BoolVar(&cfg.ClientDebug, "debug", cfg.ClientDebug, "enable anacrolix debug logs")
@@ -176,9 +173,6 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("-max-buffer-bytes must be positive, got %d", c.MaxBufferBytes))
 	} else if c.MaxBufferBytes < pieceBlockSize {
 		errs = append(errs, fmt.Errorf("-max-buffer-bytes must be at least one piece block (%d bytes), got %d", pieceBlockSize, c.MaxBufferBytes))
-	}
-	if c.LeaseDuration <= 0 {
-		errs = append(errs, fmt.Errorf("-lease-duration must be positive, got %s", c.LeaseDuration))
 	}
 	if c.GlobalDownloadBytesPerSec <= 0 {
 		errs = append(errs, fmt.Errorf("-global-download-bytes-per-sec must be positive, got %d", c.GlobalDownloadBytesPerSec))

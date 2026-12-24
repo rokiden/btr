@@ -36,7 +36,6 @@ func TestDefaultConfigMatchesProfileExceptRequiredAddresses(t *testing.T) {
 		{"MaxActiveTorrents", cfg.MaxActiveTorrents, 8},
 		{"HandshakeTimeout", cfg.HandshakeTimeout, 5 * time.Second},
 		{"MaxBufferBytes", cfg.MaxBufferBytes, int64(256 << 20)},
-		{"LeaseDuration", cfg.LeaseDuration, 5 * time.Minute},
 		{"GlobalDownloadBytesPerSec", cfg.GlobalDownloadBytesPerSec, int64(25 << 20)},
 		{"GlobalUploadBytesPerSec", cfg.GlobalUploadBytesPerSec, int64(50 << 20)},
 		{"ClientDebug", cfg.ClientDebug, false},
@@ -128,7 +127,6 @@ func TestParseConfigWithRequiredArgsReturnsDefaults(t *testing.T) {
 		cfg.MaxActiveTorrents != want.MaxActiveTorrents ||
 		cfg.HandshakeTimeout != want.HandshakeTimeout ||
 		cfg.MaxBufferBytes != want.MaxBufferBytes ||
-		cfg.LeaseDuration != want.LeaseDuration ||
 		cfg.GlobalDownloadBytesPerSec != want.GlobalDownloadBytesPerSec ||
 		cfg.GlobalUploadBytesPerSec != want.GlobalUploadBytesPerSec {
 		t.Fatalf("ParseConfig(requiredArgs) = %+v, want defaults %+v", cfg, want)
@@ -144,7 +142,6 @@ func TestParseConfigOverridesEveryField(t *testing.T) {
 		"-max-torrents", "4",
 		"-handshake-timeout", "2s",
 		"-max-buffer-bytes", "1048576",
-		"-lease-duration", "60s",
 		"-global-download-bytes-per-sec", "1000",
 		"-global-upload-bytes-per-sec", "2000",
 		"-debug",
@@ -161,7 +158,6 @@ func TestParseConfigOverridesEveryField(t *testing.T) {
 		cfg.MaxActiveTorrents != 4 ||
 		cfg.HandshakeTimeout != 2*time.Second ||
 		cfg.MaxBufferBytes != 1048576 ||
-		cfg.LeaseDuration != 60*time.Second ||
 		cfg.GlobalDownloadBytesPerSec != 1000 ||
 		cfg.GlobalUploadBytesPerSec != 2000 ||
 		!cfg.ClientDebug || !cfg.WireDebug {
@@ -179,8 +175,7 @@ func TestParseConfigRejectsInvalidValues(t *testing.T) {
 		{"zero handshake timeout", []string{"-handshake-timeout", "0s"}, "-handshake-timeout must be positive"},
 		{"zero buffer", []string{"-max-buffer-bytes", "0"}, "-max-buffer-bytes must be positive"},
 		{"negative buffer", []string{"-max-buffer-bytes", "-1"}, "-max-buffer-bytes must be positive"},
-		{"zero lease", []string{"-lease-duration", "0s"}, "-lease-duration must be positive"},
-		{"negative lease", []string{"-lease-duration", "-1s"}, "-lease-duration must be positive"},
+		{"removed lease flag", []string{"-lease-duration", "60s"}, "flag provided but not defined"},
 		{"zero download limit", []string{"-global-download-bytes-per-sec", "0"}, "-global-download-bytes-per-sec must be positive"},
 		{"negative upload limit", []string{"-global-upload-bytes-per-sec", "-5"}, "-global-upload-bytes-per-sec must be positive"},
 		{"hostname bt listen", []string{"-listen", "localhost:6881"}, "host must be an IP literal"},
@@ -250,7 +245,6 @@ func TestValidateAcceptsAddressForms(t *testing.T) {
 		{"api loopback", func(c *Config) { c.ControlAPIListenAddr = "127.0.0.1:51414" }},
 		{"metrics ipv6 loopback", func(c *Config) { c.MetricsListenAddr = "[::1]:9100" }},
 		{"metrics wider loopback", func(c *Config) { c.MetricsListenAddr = "127.0.0.2:9100" }},
-		{"lease very long", func(c *Config) { c.LeaseDuration = 1000 * time.Hour }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
