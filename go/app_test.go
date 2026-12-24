@@ -13,20 +13,28 @@ import (
 // freeLoopbackAddr returns a loopback address that was free at the time of the call.
 func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for attempt := 0; attempt < 100; attempt++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		pc, udpErr := net.ListenPacket("udp4", addr)
+		ln.Close()
+		if udpErr != nil {
+			continue
+		}
+		pc.Close()
+		return addr
 	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
+	t.Fatal("could not reserve a free loopback TCP/UDP port")
+	return ""
 }
 
 func testConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := DefaultConfig()
+	cfg.disableDHT = true
 	cfg.BitTorrentListenAddr = freeLoopbackAddr(t)
 	for {
 		cfg.ControlAPIListenAddr = freeLoopbackAddr(t)
@@ -55,7 +63,7 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 
 	// A registered session must be dropped by Close, with its storage handle.
 	infoHash := testInfoHash(0xA1)
-	if _, _, err := a.registry.Register(infoHash, [][]string{{"https://tracker.example/announce"}}, testLeaseDuration); err != nil {
+	if _, _, err := a.registry.Register(infoHash, nil, testLeaseDuration); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 	if got := a.buffer.Stats().OpenTorrents; got != 1 {

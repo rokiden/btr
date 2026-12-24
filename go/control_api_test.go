@@ -37,7 +37,7 @@ type controlFixture struct {
 func newControlFixture(t *testing.T, blocks, maxTorrents int, allow string) *controlFixture {
 	t.Helper()
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), blocks, maxTorrents, clock)
+	f := newRegistryFixtureWith(t, newIsolatedClientConfig(t.TempDir(), nil, false, false), blocks, maxTorrents, clock)
 	allowed, err := parseCIDRs(allow)
 	if err != nil {
 		t.Fatal(err)
@@ -331,6 +331,7 @@ func TestControlRejectsInvalidBodyWithoutCreatingSession(t *testing.T) {
 		"ws scheme":            `{"trackers":[["ws://a.example/x"]],"lease_seconds":300}`,
 		"empty tracker URL":    `{"trackers":[[""]],"lease_seconds":300}`,
 		"tracker without host": `{"trackers":[["https://"]],"lease_seconds":300}`,
+		"tracker userinfo":     `{"trackers":[["https://user:pass@a.example/announce"]],"lease_seconds":300}`,
 		"unparseable tracker":  `{"trackers":[["http://[::1"]],"lease_seconds":300}`,
 		"one bad in a tier":    `{"trackers":[["https://a.example/announce","gopher://b.example"]],"lease_seconds":300}`,
 	}
@@ -355,6 +356,7 @@ func TestControlInvalidUpdateLeavesSessionUnchanged(t *testing.T) {
 	for _, body := range []string{
 		`{"trackers":["https://bad.example/announce"],"lease_seconds":60}`,
 		`{"trackers":[["ftp://bad.example/x"]],"lease_seconds":60}`,
+		`{"trackers":[["https://user:pass@bad.example/announce"]],"lease_seconds":60}`,
 		`{"trackers":[],"lease_seconds":0}`,
 		`{"trackers":[],"lease_seconds":9223372037}`,
 		`{"trackers":[]}`,

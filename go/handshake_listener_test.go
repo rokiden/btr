@@ -75,7 +75,7 @@ func newGate(t *testing.T, o gateOptions) *gate {
 		raw.Close()
 		t.Fatal(err)
 	}
-	cfg := newClientConfig(t.TempDir(), testMasters(t), false, false)
+	cfg := newIsolatedClientConfig(t.TempDir(), testMasters(t), false, false)
 	cfg.HandshakesTimeout = o.timeout
 	attachHandshakeRelease(cfg, slots)
 	if o.configure != nil {

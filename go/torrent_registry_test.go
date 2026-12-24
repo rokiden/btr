@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"io"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -33,11 +34,26 @@ type registryFixture struct {
 	client   *torrent.Client
 }
 
+// newIsolatedClientConfig returns the production client configuration with automatic public
+// discovery and network listeners disabled. Unit fixtures use it when they need deterministic
+// behaviour without external trackers, DHT bootstrap nodes, or local UDP ports.
+func newIsolatedClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebug bool) *torrent.ClientConfig {
+	cfg := newClientConfig(dataDir, masters, clientDebug, wireDebug)
+	cfg.DisableTrackers = true
+	cfg.NoDHT = true
+	cfg.DisablePEX = true
+	cfg.DisableUTP = true
+	cfg.DisableTCP = true
+	cfg.DialForPeerConns = false
+	cfg.ListenPacket = nil
+	return cfg
+}
+
 // newRegistryFixture builds a registry over a buffer of the given number of blocks, on the system clock
-// and with trackers disabled, as in production.
+// and with automatic discovery disabled.
 func newRegistryFixture(t *testing.T, blocks, maxTorrents int) *registryFixture {
 	t.Helper()
-	return newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), blocks, maxTorrents, systemClock{})
+	return newRegistryFixtureWith(t, newIsolatedClientConfig(t.TempDir(), nil, false, false), blocks, maxTorrents, systemClock{})
 }
 
 // newRegistryFixtureWith builds a registry over a client made from cfg and a buffer of the given number
@@ -138,9 +154,11 @@ func TestValidateTrackers(t *testing.T) {
 	if err := validateTrackers(nil); err != nil {
 		t.Fatalf("validateTrackers(nil): %v", err)
 	}
-	for _, bad := range []string{"", "ftp://tracker.example/x", "tracker.example:80", "https://", "http://[::1"} {
+	for _, bad := range []string{"", "ftp://tracker.example/x", "tracker.example:80", "https://", "http://[::1", "https://user:pass@tracker.example/announce"} {
 		if err := validateTrackers([][]string{{bad}}); err == nil {
 			t.Errorf("validateTrackers accepted %q", bad)
+		} else if strings.Contains(bad, "user:pass") && strings.Contains(err.Error(), "pass") {
+			t.Errorf("userinfo validation error exposes credentials: %v", err)
 		}
 	}
 }
@@ -450,7 +468,7 @@ func TestMetadataLessSessionIsDroppedByRegistryClose(t *testing.T) {
 // rejected before any session is created.
 func TestRegisterGrantsAndRenewsLeaseFromRequest(t *testing.T) {
 	clock := newFakeClock()
-	f := newRegistryFixtureWith(t, newClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
+	f := newRegistryFixtureWith(t, newIsolatedClientConfig(t.TempDir(), nil, false, false), 4, 2, clock)
 	h := testInfoHash(0x95)
 	now := clock.Now()
 

@@ -13,9 +13,9 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 )
 
-// Client-backed teardown tests. They use test-only client configs with tracker discovery or TCP
-// listening enabled. The production client keeps trackers disabled until PLAN.md Step 8 (see the
-// comments at each use). These tests prove what Drop does once those features are on.
+// Client-backed teardown tests. They use client configs with tracker discovery or TCP listening
+// enabled, with other automatic discovery disabled so they stay local. These tests prove what Drop
+// does to trackers and peer connections.
 
 // announceRecorder is a local, deterministic HTTP tracker. It answers every announce with an empty peer
 // list and a one-hour interval, so the library repeats no announce during a test. It records the event
@@ -69,8 +69,8 @@ func countEvent(events []string, event string) int {
 func TestExpiryStopsTrackerAnnounces(t *testing.T) {
 	tracker := newAnnounceRecorder(t)
 	clock := newFakeClock()
-	// Test-only config: trackers are enabled. The production config keeps DisableTrackers until Step 8.
-	cfg := newClientConfig(t.TempDir(), nil, false, false)
+	// Trackers enabled with no DHT/UTP so the test only uses its local tracker.
+	cfg := newIsolatedClientConfig(t.TempDir(), nil, false, false)
 	cfg.DisableTrackers = false
 	f := newRegistryFixtureWith(t, cfg, 4, 2, clock)
 	h := testInfoHash(0xc1)
@@ -133,9 +133,8 @@ const loopbackHost = "127.0.0.1"
 // side. A remote client connects over loopback TCP; after expiry the remote must observe the close.
 func TestExpiryClosesPeerConnections(t *testing.T) {
 	clock := newFakeClock()
-	// Test-only config: TCP listening is on, on loopback only. The production config keeps TCP disabled
-	// until Step 8.
-	cfg := newClientConfig(t.TempDir(), nil, false, false)
+	// TCP listening is on, on loopback only, with automatic discovery disabled.
+	cfg := newIsolatedClientConfig(t.TempDir(), nil, false, false)
 	cfg.DisableTCP = false
 	cfg.DisableIPv6 = true
 	cfg.ListenHost = func(string) string { return loopbackHost }

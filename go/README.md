@@ -2,7 +2,7 @@
 
 A minimal inbound BitTorrent peer using `anacrolix/torrent`. Its custom TCP listener reads the standard 68-byte plaintext handshake, and if the info hash is already registered, returns the **same buffered connection** to anacrolix. Handshakes never create torrents.
 
-This is a prototype, not the relay. Hash registration is accepted only from allowlisted source IPs, caps registered torrents, and disables DHT/trackers/uTP and piece downloads. Each BitTorrent peer is classified by its remote IP: masters (`-allow`) may receive piece availability and piece uploads; every other peer is swarm and receives neither. Torrent metadata may still be exchanged. Connections that cannot be judged as plaintext are passed to anacrolix as possible MSE: a first byte other than 0x13, a 0x13 start whose protocol name does not match, or a 0x13 start that is still incomplete at the inspection deadline. These never create a torrent, and anacrolix refuses MSE for hashes it does not hold. The relay closes a socket without handing it on when a complete plaintext handshake names an unregistered hash, when it ends before a first byte or a complete candidate arrives, when no byte arrives before the inspection deadline, or when its pool is full at accept.
+This is a prototype, not the relay. Hash registration is accepted only from allowlisted source IPs, caps registered torrents, enables TCP/uTP connectivity and public-source discovery (trackers, DHT, and PEX), and keeps piece downloads disabled until the demand scheduler is implemented. Each BitTorrent peer is classified by its remote IP: masters (`-allow`) may receive piece availability and piece uploads; every other peer is swarm and receives neither. Torrent metadata may still be exchanged. Connections that cannot be judged as plaintext are passed to anacrolix as possible MSE: a first byte other than 0x13, a 0x13 start whose protocol name does not match, or a 0x13 start that is still incomplete at the inspection deadline. These never create a torrent, and anacrolix refuses MSE for hashes it does not hold. The relay closes a socket without handing it on when a complete plaintext handshake names an unregistered hash, when it ends before a first byte or a complete candidate arrives, when no byte arrives before the inspection deadline, or when its pool is full at accept.
 
 ## Development setup
 
@@ -23,7 +23,7 @@ The `require` line keeps the upstream version `v1.66.2` as the fork's base versi
 
 ## Run
 
-`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all interfaces are intended. Metrics are configured for `127.0.0.1:9100` by default; the endpoint is added in a later implementation step.
+`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all IPv4 interfaces are intended. Metrics are configured for `127.0.0.1:9100` by default; the endpoint is added in a later implementation step.
 
 For the current host-network test, the host has `10.89.0.1` on the same network as qBittorrent (`10.89.0.209`). Bind only that interface and allow qBittorrent's source IP:
 
@@ -35,7 +35,7 @@ For the current host-network test, the host has `10.89.0.1` on the same network 
 
 Registration is the only way to create a torrent: the control API below, through the internal registry (`torrent_registry.go`). Sessions get a fixed-capacity piece buffer, a tracker list, `-max-torrents` enforcement, and piece download disabled; uploads are governed by the peer class policy. An incoming handshake never creates a session; a complete plaintext handshake for an unregistered hash is closed, from any source.
 
-**Pending handshakes.** Each socket is inspected in its own goroutine. Pending sockets are bounded by two pools: 4 slots for sources in `-allow` and 16 for all others. A socket that finds its pool full is closed at once, before inspection. The relay closes a socket without handing it to anacrolix in these cases, and frees its slot before the close:
+**Incoming TCP handshakes.** Each TCP socket is inspected in its own goroutine. Pending TCP sockets are bounded by two pools: 4 slots for sources in `-allow` and 16 for all others. A socket that finds its pool full is closed at once, before inspection. The relay closes a socket without handing it to anacrolix in these cases, and frees its slot before the close:
 - a complete plaintext handshake that names an unregistered hash;
 - an end of stream or reset before a first byte, or before a complete candidate;
 - no byte before the inspection deadline (`-handshake-timeout`, 5 seconds by default).
@@ -44,12 +44,12 @@ A socket occupies its slot from accept through inspection. A 0x13 start that is 
 
 Handed-off sockets are bounded by a timer of `-handshake-timeout` plus one second. The timer starts at the handoff, so a socket cannot wait in the queue longer than that. When anacrolix takes the socket with `Accept`, the timer restarts for the same length, so the library's own handshake deadline falls inside the hold. The slot is released when the library completes the BitTorrent handshake, when the connection closes, or when the hold expires. Expiry also closes the socket.
 
-The library's own limit is 128 pending handshakes and 8 per IP. The pool bounds keep that limit unreachable from swarm sources. The pools are separate, so silent public sockets cannot take the master slots. `-handshake-timeout` also sets the library's handshake timeout, so the two stay consistent.
+The library's own limit is 128 pending handshakes and 8 per IP. For incoming TCP, the separate app pools keep silent public sockets from taking the master slots and keep swarm TCP handshakes from consuming the library's full pending limit. Incoming uTP goes directly to the library and does not use these app pools; unknown uTP hashes still cannot create sessions, but public uTP handshakes can consume the library's pending slots up to its limits. `-handshake-timeout` also sets the library's handshake timeout, so the two stay consistent.
 
 ### Access control and firewalling
 
 - **Control API (`-api-listen`):** firewall this port so only the controller's WireGuard address can reach it. `-allow` is also checked in the app, but it is not a substitute for a firewall.
-- **BitTorrent port (`-listen`):** do not restrict it to the master. The brief requires public peer sources, so the port must accept the connections that public discovery needs once Step 8 enables it. Until Step 8, the relay performs no automatic public discovery: DHT, trackers, and PEX are disabled. A public peer can still connect manually to a registered hash, so the port's reachability is not a discovery control.
+- **BitTorrent port (`-listen`):** do not restrict it to the master. The brief requires public peer sources, so the port accepts public TCP and uTP peers and the relay announces registered sessions to configured trackers, DHT, and PEX. A public peer can connect manually to a registered hash, so the port's reachability is not a discovery control. Public peers remain download sources only: the peer class policy never advertises availability or uploads piece data to them.
 - **Peer classes are the access control for BitTorrent.** `-allow` marks masters, which may receive piece availability and piece uploads. Every other peer is swarm (or unknown) and receives neither, whatever its source. The class policy does not restrict downloads from public sources.
 - **Firewall rules** protect unrelated services on the host and limit exposure. They do not separate masters from swarm peers on the BitTorrent port.
 
@@ -70,7 +70,7 @@ The API listens on `-api-listen` only. It has one endpoint, `PUT /torrents/<hash
 }
 ```
 
-- `trackers`: the complete tracker list as tiers. `[]` is an explicit empty list and removes every tracker. Each tier is a list of URLs; only `http`, `https`, and `udp` are accepted. Empty tiers are allowed. `null` or a missing field is rejected.
+- `trackers`: the complete tracker list as tiers. `[]` is an explicit empty list and removes every tracker. Each tier is a list of URLs; only `http`, `https`, and `udp` are accepted, and tracker URLs must not contain userinfo (for example, embedded username/password). Empty tiers are allowed. `null` or a missing field is rejected.
 - `lease_seconds`: the lease this request grants, in seconds. It must be a positive JSON integer. `null`, a missing field, zero, a negative value, a fraction or exponent, a quoted number, or a value above `9223372036` (the largest whole number of seconds that fits Go's `time.Duration`) is rejected. Every successful request sets the lease to now plus this value, so a renewal may change the duration.
 - No other fields are accepted. The body is limited to 65536 bytes, must be a single JSON object, and must not have trailing data.
 
@@ -113,7 +113,7 @@ A rejected request changes nothing: it creates no session, does not change track
 - Lease expiry: a session expires when the clock reaches `lease_expires_at`. A `PUT` that arrives strictly before the deadline renews the session. A `PUT` at or after it finds the session expired and creates a new one (`201`). Expiry drops the torrent, closes its peer connections, returns its unpinned buffer pieces to the pool, and asks the torrent library to send each tracker a `stopped` announce. A piece that an upload still holds is freed when that upload ends.
   - The `stopped` announce is best-effort, not guaranteed. The library sends it asynchronously after the drop, and only if an announce to that tracker succeeded earlier and the most recent announce did not fail. The stop request itself may fail, and it is lost if the process exits first.
   - A new session for the same hash can race it. The library keys announce state by info hash and tracker URL, not by info hash alone, so a `PUT` right after expiry may take over the pending `stopped` for the new session's announces, and the tracker may then see no `stopped` for the old session.
-  - Trackers are disabled in this build until PLAN.md Step 8, so no tracker announces happen yet.
+  - Tracker URLs from each successful `PUT` are applied to the session. A tracker removed by a replacement `PUT` receives a best-effort `stopped`, and a dropped or expired session stops its active trackers. Public discovery (trackers, DHT, and PEX) is used only to find download sources; it does not grant swarm peers availability or piece uploads.
 - Stopping a relay is done by stopping renewals; there is no `DELETE`. The session ends at its deadline.
 
 ### Controller ordering (required)

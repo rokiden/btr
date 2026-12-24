@@ -36,6 +36,10 @@ type Config struct {
 	GlobalUploadBytesPerSec   int64
 	ClientDebug               bool
 	WireDebug                 bool
+
+	// disableDHT keeps deterministic tests from contacting public DHT bootstrap nodes. It is
+	// unexported and has no flag; production configurations leave DHT enabled.
+	disableDHT bool
 }
 
 // DefaultConfig returns the default configuration. BitTorrentListenAddr and ControlAPIListenAddr have
@@ -74,7 +78,7 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 
 	fs := flag.NewFlagSet("btr-go-peer", flag.ContinueOnError)
 	fs.SetOutput(output)
-	fs.StringVar(&cfg.BitTorrentListenAddr, "listen", cfg.BitTorrentListenAddr, "required: BitTorrent TCP listen address as IP:port (IP literal; 0.0.0.0:port for all interfaces)")
+	fs.StringVar(&cfg.BitTorrentListenAddr, "listen", cfg.BitTorrentListenAddr, "required: BitTorrent TCP listen address as IP:port (IP literal; 0.0.0.0:port for all IPv4 interfaces)")
 	fs.StringVar(&cfg.ControlAPIListenAddr, "api-listen", cfg.ControlAPIListenAddr, "required: control API address as IP:port; must be a specific WireGuard interface address")
 	fs.StringVar(&cfg.MetricsListenAddr, "metrics-listen", cfg.MetricsListenAddr, "metrics address as IP:port; must be a loopback IP literal")
 	fs.StringVar(&allow, "allow", allow, "comma-separated master peer CIDRs (also the control API allowlist)")

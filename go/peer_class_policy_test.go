@@ -605,7 +605,7 @@ func TestPeerClassPoliciesGrantOnlyMasters(t *testing.T) {
 	if got := peerClassPolicies(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("policies = %+v, want %+v", got, want)
 	}
-	cl, err := torrent.NewClient(newClientConfig(t.TempDir(), testMasters(t), false, false))
+	cl, err := torrent.NewClient(newIsolatedClientConfig(t.TempDir(), testMasters(t), false, false))
 	if err != nil {
 		t.Fatalf("NewClient with production class config: %v", err)
 	}

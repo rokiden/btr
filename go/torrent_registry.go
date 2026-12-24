@@ -372,6 +372,9 @@ func validateTrackers(tiers [][]string) error {
 			if u.Host == "" {
 				return fmt.Errorf("tracker %q: missing host", raw)
 			}
+			if u.User != nil {
+				return errors.New("tracker URL userinfo is not supported")
+			}
 		}
 	}
 	return nil

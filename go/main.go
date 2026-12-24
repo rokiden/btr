@@ -129,23 +129,30 @@ func parseCIDRs(value string) ([]*net.IPNet, error) {
 
 // newClientConfig returns the torrent client configuration. Peers are classified by masters (see
 // peer_class.go): masters may receive availability and piece uploads, and every other peer is swarm
-// and receives neither. Piece downloads stay disabled per torrent until Step 11. DHT, trackers, TCP,
-// and uTP stay disabled until Step 8.
+// and receives neither. Piece downloads stay disabled per torrent until Step 11.
+//
+// TCP, uTP, trackers, DHT, and PEX are enabled so registered sessions can discover public sources
+// and obtain metadata. The library's built-in TCP listener stays disabled because incoming TCP
+// handshakes must pass through knownHashListener; newRelayClient adds TCP dialers for outgoing
+// connections. uTP and DHT share the client's UDP socket, configured by configureClientListen.
 func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebug bool) *torrent.ClientConfig {
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = dataDir
 	cfg.AcceptPeerConnections = true
 	cfg.AlwaysWantConns = true
+	// Incoming TCP is handled by knownHashListener, not the library's TCP listener.
 	cfg.DisableTCP = true
-	cfg.DisableUTP = true
-	cfg.NoDHT = true
-	cfg.DisableTrackers = true
+	cfg.DisableUTP = false
+	cfg.NoDHT = false
+	cfg.DisableTrackers = false
 	cfg.NoDefaultPortForwarding = true
-	cfg.DialForPeerConns = false
+	// The library's built-in UDP socket dials uTP; newRelayClient adds the TCP dialers.
+	cfg.DialForPeerConns = true
 	cfg.DisableWebseeds = true
 	cfg.DisableWebtorrent = true
-	cfg.DisablePEX = true
+	cfg.DisablePEX = false
 	cfg.DisableAcceptRateLimiting = false
+	cfg.ListenPort = 0
 	cfg.PeerClassRules = peerClassRules(masters)
 	cfg.PeerClassPolicies = peerClassPolicies()
 	// The relay never downloads (Step 11), so the fork's upload-ratio limit would stop uploads to each

@@ -9,8 +9,9 @@ import (
 	"github.com/anacrolix/torrent"
 )
 
-// Default pending-handshake slots per pool. The library's own limit is 128 pending handshakes in total and 8
-// per IP, so these bounds keep the library's limit unreachable from swarm sources.
+// Default pending-handshake slots per pool. The aggregate TCP pools stay below the library's 128-total
+// limit. The library's 8-per-IP limit is still enforced independently, and incoming uTP bypasses these
+// app pools and uses the library's limits directly.
 const (
 	defaultMasterHandshakeSlots = 4
 	defaultSwarmHandshakeSlots  = 16

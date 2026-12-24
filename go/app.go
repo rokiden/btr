@@ -82,10 +82,16 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	})
 
 	clientCfg := newClientConfig(dataDir, cfg.MasterAllowlist, cfg.ClientDebug, cfg.WireDebug)
+	if cfg.disableDHT {
+		clientCfg.NoDHT = true
+	}
+	if err := configureClientListen(clientCfg, cfg.BitTorrentListenAddr); err != nil {
+		return fail(fmt.Errorf("configure torrent client listen address: %w", err))
+	}
 	// The library's handshake deadline matches the inspection deadline, and its pending slot ends before the hold.
 	clientCfg.HandshakesTimeout = cfg.HandshakeTimeout
 	attachHandshakeRelease(clientCfg, slots)
-	client, err := torrent.NewClient(clientCfg)
+	client, err := newRelayClient(clientCfg)
 	if err != nil {
 		return fail(fmt.Errorf("create torrent client: %w", err))
 	}
@@ -119,7 +125,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 
 	client.AddListener(incoming)
 
-	log.Printf("listening on %s; handshakes are accepted from any source only for registered hashes; discovery and downloads are disabled",
+	log.Printf("listening on %s; handshakes are accepted from any source only for registered hashes; TCP/uTP connectivity and public-source discovery are enabled; piece downloads remain disabled",
 		listener.Addr())
 	log.Printf("plaintext peer handshakes are inspected and replayed into anacrolix; known-hash MSE connections are delegated to it")
 	log.Printf("master peers (availability and uploads): %s; all other peers are swarm (no availability, no uploads); piece buffer: %d bytes; max torrents: %d",
