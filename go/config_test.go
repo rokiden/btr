@@ -12,18 +12,18 @@ import (
 	"time"
 )
 
-// testCacheDir is an absolute cache parent used by config-only tests; it is never created.
-const testCacheDir = "/var/cache/btr-go-peer"
+// testDataDir is an absolute data directory used by config-only tests; it is never created.
+const testDataDir = "/var/cache/btr-go-peer"
 
-// requiredArgs supplies the explicit listen addresses and cache directory that have no default.
-var requiredArgs = []string{"-listen", "127.0.0.1:6881", "-api-listen", "127.0.0.1:51414", "-cache-dir", testCacheDir}
+// requiredArgs supplies the explicit listen addresses and data directory that have no default.
+var requiredArgs = []string{"-listen", "127.0.0.1:6881", "-api-listen", "127.0.0.1:51414", "-data-dir", testDataDir}
 
-// validConfig returns DefaultConfig with the required listen addresses and cache directory set.
+// validConfig returns DefaultConfig with the required listen addresses and data directory set.
 func validConfig() Config {
 	cfg := DefaultConfig()
 	cfg.BitTorrentListenAddr = "127.0.0.1:6881"
 	cfg.ControlAPIListenAddr = "127.0.0.1:51414"
-	cfg.CacheDir = testCacheDir
+	cfg.DataDir = testDataDir
 	return cfg
 }
 
@@ -37,7 +37,7 @@ func TestDefaultConfigMatchesProfileExceptRequiredAddresses(t *testing.T) {
 	}{
 		{"BitTorrentListenAddr", cfg.BitTorrentListenAddr, ""},
 		{"ControlAPIListenAddr", cfg.ControlAPIListenAddr, ""},
-		{"CacheDir", cfg.CacheDir, ""},
+		{"DataDir", cfg.DataDir, ""},
 		{"MetricsListenAddr", cfg.MetricsListenAddr, "127.0.0.1:9100"},
 		{"MasterAllowlist", cfg.masterAllowlistString(), "127.0.0.1/32,::1/128"},
 		{"MaxActiveTorrents", cfg.MaxActiveTorrents, 8},
@@ -55,12 +55,12 @@ func TestDefaultConfigMatchesProfileExceptRequiredAddresses(t *testing.T) {
 	}
 }
 
-func TestDefaultConfigRequiresListenAddressesAndCacheDir(t *testing.T) {
+func TestDefaultConfigRequiresListenAddressesAndDataDir(t *testing.T) {
 	err := DefaultConfig().Validate()
 	if err == nil {
 		t.Fatal("DefaultConfig() passed validation without required settings")
 	}
-	for _, want := range []string{"-listen is required", "-api-listen is required", "-cache-dir is required"} {
+	for _, want := range []string{"-listen is required", "-api-listen is required", "-data-dir is required"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not contain %q", err, want)
 		}
@@ -75,27 +75,27 @@ func TestParseConfigWithoutArgsReportsMissingRequiredSettings(t *testing.T) {
 	if err == nil {
 		t.Fatal("ParseConfig(nil) succeeded, want missing-required-setting error")
 	}
-	for _, want := range []string{"-listen is required", "-api-listen is required", "-cache-dir is required"} {
+	for _, want := range []string{"-listen is required", "-api-listen is required", "-data-dir is required"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not contain %q", err, want)
 		}
 	}
 }
 
-func TestParseConfigRequiresEachListenAddressAndCacheDir(t *testing.T) {
+func TestParseConfigRequiresEachListenAddressAndDataDir(t *testing.T) {
 	tests := []struct {
 		name    string
 		args    []string
 		want    string
 		notWant string
 	}{
-		{"only listen", []string{"-listen", "0.0.0.0:6881", "-cache-dir", testCacheDir}, "-api-listen is required", "-listen is required"},
-		{"only api listen", []string{"-api-listen", "10.20.0.1:51414", "-cache-dir", testCacheDir}, "-listen is required", "-api-listen is required"},
-		{"empty listen", []string{"-listen", "", "-api-listen", "10.20.0.1:51414", "-cache-dir", testCacheDir}, "-listen is required", "-api-listen is required"},
-		{"empty api listen", []string{"-listen", "0.0.0.0:6881", "-api-listen", "", "-cache-dir", testCacheDir}, "-api-listen is required", "-listen is required"},
-		{"missing cache dir", []string{"-listen", "0.0.0.0:6881", "-api-listen", "10.20.0.1:51414"}, "-cache-dir is required", "-cache-dir must be"},
-		{"empty cache dir", []string{"-listen", "0.0.0.0:6881", "-api-listen", "10.20.0.1:51414", "-cache-dir", ""}, "-cache-dir is required", "-listen is required"},
-		{"whitespace cache dir", []string{"-listen", "0.0.0.0:6881", "-api-listen", "10.20.0.1:51414", "-cache-dir", "   "}, "-cache-dir is required", "-listen is required"},
+		{"only listen", []string{"-listen", "0.0.0.0:6881", "-data-dir", testDataDir}, "-api-listen is required", "-listen is required"},
+		{"only api listen", []string{"-api-listen", "10.20.0.1:51414", "-data-dir", testDataDir}, "-listen is required", "-api-listen is required"},
+		{"empty listen", []string{"-listen", "", "-api-listen", "10.20.0.1:51414", "-data-dir", testDataDir}, "-listen is required", "-api-listen is required"},
+		{"empty api listen", []string{"-listen", "0.0.0.0:6881", "-api-listen", "", "-data-dir", testDataDir}, "-api-listen is required", "-listen is required"},
+		{"missing data dir", []string{"-listen", "0.0.0.0:6881", "-api-listen", "10.20.0.1:51414"}, "-data-dir is required", "-data-dir must be"},
+		{"empty data dir", []string{"-listen", "0.0.0.0:6881", "-api-listen", "10.20.0.1:51414", "-data-dir", ""}, "-data-dir is required", "-listen is required"},
+		{"whitespace data dir", []string{"-listen", "0.0.0.0:6881", "-api-listen", "10.20.0.1:51414", "-data-dir", "   "}, "-data-dir is required", "-listen is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -132,7 +132,7 @@ func TestParseConfigWithRequiredArgsReturnsDefaults(t *testing.T) {
 	want := validConfig()
 	if cfg.BitTorrentListenAddr != want.BitTorrentListenAddr ||
 		cfg.ControlAPIListenAddr != want.ControlAPIListenAddr ||
-		cfg.CacheDir != want.CacheDir ||
+		cfg.DataDir != want.DataDir ||
 		cfg.MetricsListenAddr != want.MetricsListenAddr ||
 		cfg.masterAllowlistString() != want.masterAllowlistString() ||
 		cfg.MaxActiveTorrents != want.MaxActiveTorrents ||
@@ -148,7 +148,7 @@ func TestParseConfigOverridesEveryField(t *testing.T) {
 	args := []string{
 		"-listen", "0.0.0.0:51413",
 		"-api-listen", "10.20.0.1:51414",
-		"-cache-dir", "/srv/btr-cache",
+		"-data-dir", "/srv/btr-cache",
 		"-metrics-listen", "[::1]:9200",
 		"-allow", "10.20.0.2/32, 10.20.0.3/32",
 		"-max-torrents", "4",
@@ -165,7 +165,7 @@ func TestParseConfigOverridesEveryField(t *testing.T) {
 	}
 	if cfg.BitTorrentListenAddr != "0.0.0.0:51413" ||
 		cfg.ControlAPIListenAddr != "10.20.0.1:51414" ||
-		cfg.CacheDir != "/srv/btr-cache" ||
+		cfg.DataDir != "/srv/btr-cache" ||
 		cfg.MetricsListenAddr != "[::1]:9200" ||
 		cfg.masterAllowlistString() != "10.20.0.2/32,10.20.0.3/32" ||
 		cfg.MaxActiveTorrents != 4 ||
@@ -178,7 +178,7 @@ func TestParseConfigOverridesEveryField(t *testing.T) {
 	}
 }
 
-func TestParseConfigResolvesRelativeCacheDir(t *testing.T) {
+func TestParseConfigResolvesRelativeDataDir(t *testing.T) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -186,15 +186,15 @@ func TestParseConfigResolvesRelativeCacheDir(t *testing.T) {
 	args := []string{
 		"-listen", "127.0.0.1:6881",
 		"-api-listen", "127.0.0.1:51414",
-		"-cache-dir", filepath.Join("relative", "cache"),
+		"-data-dir", filepath.Join("relative", "cache"),
 	}
 	cfg, err := ParseConfig(args, &bytes.Buffer{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := filepath.Join(cwd, "relative", "cache")
-	if cfg.CacheDir != want || !filepath.IsAbs(cfg.CacheDir) {
-		t.Fatalf("CacheDir = %q, want absolute %q", cfg.CacheDir, want)
+	if cfg.DataDir != want || !filepath.IsAbs(cfg.DataDir) {
+		t.Fatalf("DataDir = %q, want absolute %q", cfg.DataDir, want)
 	}
 }
 
@@ -209,6 +209,7 @@ func TestParseConfigRejectsInvalidValues(t *testing.T) {
 		{"zero buffer", []string{"-max-buffer-bytes", "0"}, "-max-buffer-bytes must be positive"},
 		{"negative buffer", []string{"-max-buffer-bytes", "-1"}, "-max-buffer-bytes must be positive"},
 		{"removed lease flag", []string{"-lease-duration", "60s"}, "flag provided but not defined"},
+		{"removed cache-dir flag", []string{"-cache-dir", testDataDir}, "flag provided but not defined"},
 		{"zero download limit", []string{"-global-download-bytes-per-sec", "0"}, "-global-download-bytes-per-sec must be positive"},
 		{"negative upload limit", []string{"-global-upload-bytes-per-sec", "-5"}, "-global-upload-bytes-per-sec must be positive"},
 		{"min int64 download limit", []string{"-global-download-bytes-per-sec", "-9223372036854775808"}, "-global-download-bytes-per-sec must be positive"},
@@ -296,7 +297,7 @@ func TestValidateAcceptsAddressForms(t *testing.T) {
 
 func TestValidateReportsAllInvalidFields(t *testing.T) {
 	cfg := validConfig()
-	cfg.CacheDir = ""
+	cfg.DataDir = ""
 	cfg.MaxActiveTorrents = 0
 	cfg.MaxBufferBytes = 0
 	cfg.MetricsListenAddr = "10.0.0.1:0"
@@ -304,7 +305,7 @@ func TestValidateReportsAllInvalidFields(t *testing.T) {
 	if err == nil {
 		t.Fatal("Validate() accepted four invalid fields")
 	}
-	for _, want := range []string{"-cache-dir", "-max-torrents", "-max-buffer-bytes", "-metrics-listen"} {
+	for _, want := range []string{"-data-dir", "-max-torrents", "-max-buffer-bytes", "-metrics-listen"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %s", err, want)
 		}
@@ -336,12 +337,12 @@ func TestMaxBufferBytesBlockBoundary(t *testing.T) {
 	}
 }
 
-func TestZeroConfigReportsEveryRequiredAddressAndCacheDir(t *testing.T) {
+func TestZeroConfigReportsEveryRequiredAddressAndDataDir(t *testing.T) {
 	err := (Config{}).Validate()
 	if err == nil {
 		t.Fatal("zero Config passed validation")
 	}
-	for _, want := range []string{"-listen is required", "-api-listen is required", "-cache-dir is required"} {
+	for _, want := range []string{"-listen is required", "-api-listen is required", "-data-dir is required"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not contain %q", err, want)
 		}

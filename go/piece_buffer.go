@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -21,10 +22,9 @@ const pieceBlockSize = 16 << 10
 // maxPieceBufferBlocks keeps the byte size of the backing file representable as an int.
 const maxPieceBufferBlocks = math.MaxInt / pieceBlockSize
 
-// pieceBufferFilePattern names the single ephemeral backing file created under the run's cache
-// directory. The file is always created fresh and removed when the buffer closes and all pinned
-// readers have released their pieces.
-const pieceBufferFilePattern = "piece-buffer-*.bin"
+// pieceBufferFileName names the single fixed backing file in the data directory. Startup cleanup
+// removes a prior file; failed construction removes a partial file; normal Close keeps it in place.
+const pieceBufferFileName = "cache.bin"
 
 var (
 	errBufferFull       = errors.New("piece buffer capacity exhausted")
@@ -42,18 +42,18 @@ var (
 // pieceZeroChunk is written over freed blocks before they return to the free list.
 var pieceZeroChunk = make([]byte, 256<<10)
 
-// pieceBuffer is a strictly bounded ephemeral-disk piece store shared by every torrent that uses it.
+// pieceBuffer is a strictly bounded disk-backed piece store shared by every torrent that uses it.
 //
-// One fixed-size backing file is created under the run's cache directory, sized to the
-// requested capacity rounded down to whole blocks, and fully reserved up front. There is no overflow
-// storage and nothing persists across restarts. A piece reserves all of its blocks atomically on its
-// first write, so partially written pieces are charged their full length. Block IDs map to fixed file
-// offsets; freed blocks are zeroed before they return to the free list, so a reserved block never
-// exposes data from an earlier piece.
+// One fixed-size backing file named cache.bin is created directly in the data directory, sized to
+// the requested capacity rounded down to whole blocks, and fully reserved up front. There is no
+// overflow storage; startup cleanup removes the file before a later run reuses the directory. A piece
+// reserves all of its blocks atomically on its first write, so partially written pieces are charged
+// their full length. Block IDs map to fixed file offsets; freed blocks are zeroed before they return
+// to the free list, so a reserved block never exposes data from an earlier piece.
 //
 // A piece with an active reader is pinned: it cannot be released, cannot be written, and its blocks
-// cannot be reused until the last reader closes. Buffer Close defers unlinking the backing-file path
-// and closing its descriptor while any pinned piece remains, so in-flight readers remain valid.
+// cannot be reused until the last reader closes. Buffer Close keeps the backing-file path and defers
+// closing its descriptor while any pinned piece remains, so in-flight readers remain valid.
 //
 // pieceBuffer implements storage.ClientImpl. Every OpenTorrent call creates a new handle identity, so
 // pieces admitted through a closed handle are never visible to a later open of the same info hash.
@@ -69,8 +69,7 @@ type pieceBuffer struct {
 	lastID   uint64
 	closed   bool // guarded by mu; no new handles after Close
 
-	fileClosed  bool // guarded by mu; backing file descriptor is closed
-	pathRemoved bool // guarded by mu; backing file path is unlinked
+	fileClosed bool // guarded by mu; backing file descriptor is closed
 
 	// writeAt is nil in production. Tests use it to inject deterministic partial I/O failures.
 	writeAt func([]byte, int64) (int, error)
@@ -113,9 +112,10 @@ type BufferStats struct {
 	OpenTorrents  int   // open torrent handles
 }
 
-// newPieceBuffer creates the fixed-size backing file in dir for maxBytes, rounded down to whole
-// blocks, and reserves its full capacity up front. It fails if the rounded capacity is zero, so a
-// configured limit is never exceeded by rounding up. On failure no backing file is left behind.
+// newPieceBuffer creates the fixed-size cache.bin backing file directly in dir for maxBytes,
+// rounded down to whole blocks, and reserves its full capacity up front. It fails if the rounded
+// capacity is zero, so a configured limit is never exceeded by rounding up. On failure a partial
+// cache.bin is removed.
 func newPieceBuffer(maxBytes int64, dir string) (*pieceBuffer, error) {
 	return newPieceBufferWithReserve(maxBytes, dir, reservePieceBufferFile)
 }
@@ -135,11 +135,11 @@ func newPieceBufferWithReserve(maxBytes int64, dir string, reserve func(*os.File
 	n := int(blocks)
 	capacity := int64(n) * pieceBlockSize
 
-	file, err := os.CreateTemp(dir, pieceBufferFilePattern)
+	path := filepath.Join(dir, pieceBufferFileName)
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("create piece buffer backing file in %s: %w", dir, err)
+		return nil, fmt.Errorf("create piece buffer backing file %s: %w", path, err)
 	}
-	path := file.Name()
 	fail := func(err error) (*pieceBuffer, error) {
 		closeErr := file.Close()
 		removeErr := os.Remove(path)
@@ -234,9 +234,10 @@ func (b *pieceBuffer) OpenTorrent(_ context.Context, _ *metainfo.Info, _ metainf
 }
 
 // Close closes every open handle, releasing its unpinned pieces, and rejects later opens. Pinned pieces
-// keep their blocks, the backing-file path, and its descriptor until their readers close, so Close
-// never frees data a reader can still reach. The path is unlinked and the descriptor closed once no
-// pieces remain. It is idempotent.
+// keep their blocks and its descriptor stays open until their readers close, so Close never frees data
+// a reader can still reach. Released blocks are zeroed; the cache.bin path itself is retained on disk
+// and is removed only by startup cleanup before a later run or by failed buffer construction. It is
+// idempotent.
 func (b *pieceBuffer) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -253,38 +254,27 @@ func (b *pieceBuffer) Close() error {
 		if err := b.releaseLocked(k, piece); err != nil {
 			errs = append(errs, fmt.Errorf("release piece %d: %w", k.index, err))
 			// The buffer is closing and this piece is unreachable: no handle is open and no reader
-			// pins it. Drop it even though zeroing failed; the backing path will be cleaned up and
-			// these blocks are never reused.
+			// pins it. Drop it even though zeroing failed; these blocks are never reused in this
+			// run, and startup cleanup will remove the retained file before a later run.
 			delete(b.pieces, k)
 		}
 	}
 	if len(b.pieces) == 0 {
-		if err := b.cleanupBackingFileLocked(); err != nil {
+		if err := b.closeBackingFileLocked(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// cleanupBackingFileLocked unlinks the backing-file path and closes the descriptor once no pieces
-// remain. It is deferred while pinned pieces remain, so platforms that forbid unlinking an open file
-// still remove the file after the final pinned reader closes. The caller holds b.mu.
-func (b *pieceBuffer) cleanupBackingFileLocked() error {
+// closeBackingFileLocked closes the backing-file descriptor once no pieces remain without removing
+// the cache.bin path. Closing is deferred while pinned pieces remain so in-flight readers stay valid.
+// The caller holds b.mu.
+func (b *pieceBuffer) closeBackingFileLocked() error {
 	if len(b.pieces) != 0 {
 		return nil
 	}
-	var errs []error
-	if !b.pathRemoved {
-		if err := os.Remove(b.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("remove piece buffer backing file %s: %w", b.path, err))
-		} else {
-			b.pathRemoved = true
-		}
-	}
-	if err := b.closeFileLocked(); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return b.closeFileLocked()
 }
 
 // closeFileLocked closes the backing-file descriptor exactly once. The caller holds b.mu.
@@ -648,11 +638,11 @@ func (r *pieceReader) Close() error {
 		err = b.releaseLocked(r.key, r.piece)
 		if err != nil && b.closed {
 			// The buffer is already closed. This reader was the last reference to the piece, so
-			// drop the unreachable reservation even if zeroing failed and clean up the path and
-			// descriptor once no other pinned pieces remain.
+			// drop the unreachable reservation even if zeroing failed and close the descriptor
+			// once no other pinned pieces remain.
 			delete(b.pieces, r.key)
 			if len(b.pieces) == 0 {
-				if cleanupErr := b.cleanupBackingFileLocked(); cleanupErr != nil {
+				if cleanupErr := b.closeBackingFileLocked(); cleanupErr != nil {
 					err = errors.Join(err, cleanupErr)
 				}
 			}
@@ -698,7 +688,7 @@ func (b *pieceBuffer) releaseLocked(k pieceKey, piece *bufferedPiece) error {
 	}
 	delete(b.pieces, k)
 	if b.closed && len(b.pieces) == 0 {
-		return b.cleanupBackingFileLocked()
+		return b.closeBackingFileLocked()
 	}
 	return nil
 }

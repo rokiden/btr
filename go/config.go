@@ -30,7 +30,7 @@ const (
 type Config struct {
 	BitTorrentListenAddr      string
 	ControlAPIListenAddr      string
-	CacheDir                  string
+	DataDir                   string
 	MetricsListenAddr         string
 	MasterAllowlist           []*net.IPNet
 	MaxActiveTorrents         int
@@ -47,7 +47,7 @@ type Config struct {
 }
 
 // DefaultConfig returns the default configuration. BitTorrentListenAddr, ControlAPIListenAddr, and
-// CacheDir have no default: they are left empty and Validate reports them as required. The metrics
+// DataDir have no default: they are left empty and Validate reports them as required. The metrics
 // listener defaults to loopback but is configurable; the master allowlist defaults to loopback, and the
 // buffer and global limits follow the recommended profile in the longer research document.
 func DefaultConfig() Config {
@@ -84,12 +84,12 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 	fs.SetOutput(output)
 	fs.StringVar(&cfg.BitTorrentListenAddr, "listen", cfg.BitTorrentListenAddr, "required: BitTorrent TCP listen address as IP:port (IP literal; 0.0.0.0:port for all IPv4 interfaces)")
 	fs.StringVar(&cfg.ControlAPIListenAddr, "api-listen", cfg.ControlAPIListenAddr, "required: control API address as IP:port; must be a specific WireGuard interface address")
-	fs.StringVar(&cfg.CacheDir, "cache-dir", cfg.CacheDir, "required: parent directory for the per-run ephemeral piece-buffer cache")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "required: existing dedicated directory used directly for piece-buffer cache.bin and torrent completion database; cleaned at startup")
 	fs.StringVar(&cfg.MetricsListenAddr, "metrics-listen", cfg.MetricsListenAddr, "metrics address as IP:port (IP literal; default is loopback)")
 	fs.StringVar(&allow, "allow", allow, "comma-separated master peer CIDRs (also the control API allowlist)")
 	fs.IntVar(&cfg.MaxActiveTorrents, "max-torrents", cfg.MaxActiveTorrents, "maximum active torrents")
 	fs.DurationVar(&cfg.HandshakeTimeout, "handshake-timeout", cfg.HandshakeTimeout, "maximum time to inspect an incoming handshake; also the library handshake timeout")
-	fs.Int64Var(&cfg.MaxBufferBytes, "max-buffer-bytes", cfg.MaxBufferBytes, "hard cap on ephemeral-disk piece buffer bytes across all torrents")
+	fs.Int64Var(&cfg.MaxBufferBytes, "max-buffer-bytes", cfg.MaxBufferBytes, "hard cap on disk-backed piece buffer bytes across all torrents")
 	fs.Int64Var(&cfg.GlobalDownloadBytesPerSec, "global-download-bytes-per-sec", cfg.GlobalDownloadBytesPerSec, "global peer download limit, shared by master and swarm peers")
 	fs.Int64Var(&cfg.GlobalUploadBytesPerSec, "global-upload-bytes-per-sec", cfg.GlobalUploadBytesPerSec, "global upload limit for piece data sent to masters")
 	fs.BoolVar(&cfg.ClientDebug, "debug", cfg.ClientDebug, "enable anacrolix debug logs")
@@ -107,12 +107,12 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("-allow: %w", err)
 	}
 	cfg.MasterAllowlist = masters
-	if strings.TrimSpace(cfg.CacheDir) != "" {
-		abs, err := filepath.Abs(cfg.CacheDir)
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		abs, err := filepath.Abs(cfg.DataDir)
 		if err != nil {
-			return Config{}, fmt.Errorf("-cache-dir: %w", err)
+			return Config{}, fmt.Errorf("-data-dir: %w", err)
 		}
-		cfg.CacheDir = abs
+		cfg.DataDir = abs
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -139,8 +139,8 @@ func (c Config) Validate() error {
 	if metricsErr != nil {
 		errs = append(errs, metricsErr)
 	}
-	if strings.TrimSpace(c.CacheDir) == "" {
-		errs = append(errs, errors.New("-cache-dir is required: pass an explicit directory path"))
+	if strings.TrimSpace(c.DataDir) == "" {
+		errs = append(errs, errors.New("-data-dir is required: pass an explicit existing directory path"))
 	}
 	if btErr == nil && apiErr == nil && metricsErr == nil {
 		// Exact duplicate endpoints are rejected here; overlapping wildcard binds are left to the OS.

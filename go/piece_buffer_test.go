@@ -126,14 +126,17 @@ func TestPieceBufferConstructorBounds(t *testing.T) {
 	requireBufferInvariants(t, b)
 }
 
-func TestPieceBufferBackingFileIsSingleFixedSizeAndRemovedOnClose(t *testing.T) {
+func TestPieceBufferBackingFileIsFixedNameAndRetainedOnClose(t *testing.T) {
 	dir := t.TempDir()
 	b, err := newPieceBuffer(4*testBlock, dir)
 	if err != nil {
 		t.Fatalf("newPieceBuffer: %v", err)
 	}
-	if got := filepath.Dir(b.path); got != dir {
-		t.Fatalf("backing file dir = %s, want %s", got, dir)
+	if got, want := b.path, filepath.Join(dir, "cache.bin"); got != want {
+		t.Fatalf("backing file path = %s, want exact %s", got, want)
+	}
+	if got := filepath.Base(b.path); got != "cache.bin" {
+		t.Fatalf("backing file name = %q, want cache.bin", got)
 	}
 	info, err := os.Stat(b.path)
 	if err != nil {
@@ -166,18 +169,23 @@ func TestPieceBufferBackingFileIsSingleFixedSizeAndRemovedOnClose(t *testing.T) 
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("backing file remains after Close: %v (err %v)", entries, err)
+	requireSingleEntry(t, dir)
+	info, err = os.Stat(b.path)
+	if err != nil {
+		t.Fatalf("backing file was not retained after Close: %v", err)
 	}
-	if !b.pathRemoved || !b.fileClosed {
-		t.Fatalf("Close state pathRemoved=%t fileClosed=%t, want both true", b.pathRemoved, b.fileClosed)
+	if got, want := info.Size(), int64(4*testBlock); got != want {
+		t.Fatalf("retained backing file size = %d, want %d", got, want)
+	}
+	if !b.fileClosed {
+		t.Fatal("Close did not close backing file descriptor")
 	}
 	if err := b.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
 }
 
-func TestPieceBufferCloseKeepsPinnedBackingFileUntilReaderCloses(t *testing.T) {
+func TestPieceBufferCloseRetainsBackingFileUntilPinnedReaderCloses(t *testing.T) {
 	dir := t.TempDir()
 	b, err := newPieceBuffer(2*testBlock, dir)
 	if err != nil {
@@ -197,14 +205,13 @@ func TestPieceBufferCloseKeepsPinnedBackingFileUntilReaderCloses(t *testing.T) {
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close with pinned piece: %v", err)
 	}
-	// Deletion is deferred while a pinned reader exists, so even platforms that forbid unlinking
-	// open files cannot leave the backing file behind.
+	// Closing the descriptor is deferred while a pinned reader exists, and the path is retained.
 	requireSingleEntry(t, dir)
 	if _, err := os.Stat(b.path); err != nil {
 		t.Fatalf("backing path missing before the pinned reader closed: %v", err)
 	}
-	if b.pathRemoved || b.fileClosed {
-		t.Fatalf("Close with pinned piece pathRemoved=%t fileClosed=%t, want both false", b.pathRemoved, b.fileClosed)
+	if b.fileClosed {
+		t.Fatal("Close with pinned piece closed the backing file descriptor")
 	}
 	got := make([]byte, len(want))
 	if n, err := r.ReadAt(got, 0); n != len(got) || err != nil || !bytes.Equal(got, want) {
@@ -213,14 +220,42 @@ func TestPieceBufferCloseKeepsPinnedBackingFileUntilReaderCloses(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatalf("reader Close: %v", err)
 	}
-	if !b.pathRemoved || !b.fileClosed {
-		t.Fatalf("final reader Close pathRemoved=%t fileClosed=%t, want both true", b.pathRemoved, b.fileClosed)
+	if !b.fileClosed {
+		t.Fatal("final reader Close did not close the backing file descriptor")
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("backing path remains after final reader Close: %v (err %v)", entries, err)
+	requireSingleEntry(t, dir)
+	if _, err := os.Stat(filepath.Join(dir, "cache.bin")); err != nil {
+		t.Fatalf("backing cache.bin was removed after final reader Close: %v", err)
 	}
 	if err := b.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestPieceBufferCloseZeroesReleasedDataAndRetainsBackingFile(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newPieceBuffer(2*testBlock, dir)
+	if err != nil {
+		t.Fatalf("newPieceBuffer: %v", err)
+	}
+	h := openTestTorrent(t, b)
+	want := pattern(2*testBlock, 0x6B)
+	if _, err := testPiece(h, 0, 2*testBlock).WriteAt(want, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	requireSingleEntry(t, dir)
+	got, err := os.ReadFile(filepath.Join(dir, "cache.bin"))
+	if err != nil {
+		t.Fatalf("read retained cache.bin: %v", err)
+	}
+	if len(got) != 2*testBlock {
+		t.Fatalf("retained cache.bin length = %d, want %d", len(got), 2*testBlock)
+	}
+	if !allZero(got) {
+		t.Fatal("Close retained non-zero released piece data in cache.bin")
 	}
 }
 
@@ -253,6 +288,9 @@ func TestPieceBufferReservationFailureCleansUpBackingFile(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "reserve") {
 				t.Fatalf("error = %v, want reservation context", err)
+			}
+			if !strings.Contains(err.Error(), "cache.bin") {
+				t.Fatalf("error = %v, want cache.bin path context", err)
 			}
 			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 				t.Fatalf("failed reservation left files: %v (err %v)", entries, err)
@@ -301,8 +339,9 @@ func TestPieceBufferIOErrorsPropagateAndReleaseFailureKeepsReservation(t *testin
 	if err := b.Close(); err == nil {
 		t.Fatal("Close after release failure succeeded, want error")
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("failed Close left backing file: %v (err %v)", entries, err)
+	requireSingleEntry(t, dir)
+	if _, err := os.Stat(filepath.Join(dir, "cache.bin")); err != nil {
+		t.Fatalf("failed Close did not retain cache.bin: %v", err)
 	}
 	if got := b.Stats(); got.Pieces != 0 || got.UsedBytes != 0 {
 		t.Fatalf("Close did not drop unreachable unpinned piece: %+v", got)
@@ -443,8 +482,9 @@ func TestPieceBufferFailedReleaseAndRetireDoNotNotify(t *testing.T) {
 	if err := b.Close(); err == nil {
 		t.Fatal("Close after failed releases succeeded, want error")
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("failed Close left backing file: %v (err %v)", entries, err)
+	requireSingleEntry(t, dir)
+	if _, err := os.Stat(filepath.Join(dir, "cache.bin")); err != nil {
+		t.Fatalf("failed Close did not retain cache.bin: %v", err)
 	}
 }
 
@@ -454,8 +494,8 @@ func requireSingleEntry(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("%s has %d entries %v, want one backing file", dir, len(entries), entries)
+	if len(entries) != 1 || entries[0].Name() != "cache.bin" {
+		t.Fatalf("%s entries = %v, want only cache.bin", dir, entries)
 	}
 }
 

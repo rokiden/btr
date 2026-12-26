@@ -163,13 +163,13 @@ func TestStartAppWiresGlobalRateLimits(t *testing.T) {
 
 func TestStartAppRejectsInvalidRateLimitWithoutLeakingResources(t *testing.T) {
 	cfg := testConfig(t)
-	root := cfg.CacheDir
+	root := cfg.DataDir
 	cfg.GlobalDownloadBytesPerSec = 0
 	if _, err := startApp(cfg, ""); err == nil {
 		t.Fatal("startApp accepted a zero download rate")
 	}
-	// Validation runs before any resource is acquired, so the storage root must stay empty.
+	// Validation runs before any resource is acquired or startup cleanup runs.
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
-		t.Fatalf("storage dirs under root = %d (err %v), want none", len(entries), err)
+		t.Fatalf("data directory entries = %d (err %v), want none", len(entries), err)
 	}
 }

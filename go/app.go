@@ -19,8 +19,8 @@ import (
 // the demand scheduler, the master availability tracker, the peer traffic sampler, the torrent client
 // (which marks itself closed, so anacrolix's accept loop stops once Accept fails), the handshake listener
 // (closing its pending sockets and its raw socket), the piece buffer, the BitTorrent listener, and then the
-// per-run cache directory. The client does not close listeners passed to AddListener, so the handshake listener
-// is closed explicitly, after the client.
+// data directory lock. The data directory and its retained files remain in place. The client does not close
+// listeners passed to AddListener, so the handshake listener is closed explicitly, after the client.
 type app struct {
 	cfg         Config
 	dataDir     string
@@ -49,12 +49,13 @@ type app struct {
 	uploadLimiter   *rate.Limiter
 }
 
-// startApp validates cfg and acquires resources. In production dataRoot must be empty, and the per-run
-// cache subdirectory is created under cfg.CacheDir. dataRoot is a test-only override for the cache
-// parent; when non-empty it replaces cfg.CacheDir so tests can isolate storage without mutating cfg.
-// Relative cache paths are resolved to absolute paths before creation for lifecycle safety. The
-// configured parent is created if absent with restrictive permissions for new directories, and only
-// the per-run child is removed on shutdown. On failure, every resource acquired so far is released
+// startApp validates cfg and acquires resources. In production dataRoot must be empty and cfg.DataDir
+// must name an existing dedicated directory. dataRoot is a test-only override; when non-empty it
+// replaces cfg.DataDir so tests can isolate storage without mutating cfg. Relative paths are resolved
+// to absolute paths. The directory is used directly without creating subdirectories or files of its
+// own: its lock is acquired, all existing contents are removed recursively at startup, and the
+// retained files remain after shutdown. Cleanup refuses the filesystem root, the working directory, and its
+// ancestors (see cleanDataDir). On failure, every resource acquired so far is released
 // before the error is returned.
 func startApp(cfg Config, dataRoot string) (*app, error) {
 	if err := cfg.Validate(); err != nil {
@@ -66,22 +67,36 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		return nil, errors.Join(append([]error{err}, life.Close()...)...)
 	}
 
-	cacheDir := dataRoot
-	if cacheDir == "" {
-		cacheDir = cfg.CacheDir
+	dataDir := dataRoot
+	if dataDir == "" {
+		dataDir = cfg.DataDir
 	}
-	cacheDir, err := filepath.Abs(cacheDir)
+	dataDir, err := filepath.Abs(dataDir)
 	if err != nil {
-		return fail(fmt.Errorf("resolve cache dir: %w", err))
+		return fail(fmt.Errorf("resolve data dir: %w", err))
 	}
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return fail(fmt.Errorf("create cache dir %s: %w", cacheDir, err))
-	}
-	dataDir, err := os.MkdirTemp(cacheDir, "btr-go-peer-")
+	// Store the canonical path so every later use names the same directory the lock is taken on.
+	resolved, err := filepath.EvalSymlinks(dataDir)
 	if err != nil {
-		return fail(fmt.Errorf("create per-run cache dir in %s: %w", cacheDir, err))
+		return fail(fmt.Errorf("data directory %s: %w", dataDir, err))
 	}
-	life.add("storage dir", func() error { return os.RemoveAll(dataDir) })
+	dataDir = resolved
+	info, err := os.Stat(dataDir)
+	if err != nil {
+		return fail(fmt.Errorf("data directory %s: %w", dataDir, err))
+	}
+	if !info.IsDir() {
+		return fail(fmt.Errorf("data directory %s is not a directory", dataDir))
+	}
+	// Cleanup runs on the descriptor that holds the lock, not on a path re-resolved after locking.
+	dirLock, err := lockDataDir(dataDir)
+	if err != nil {
+		return fail(err)
+	}
+	life.add("data dir lock", dirLock.Close)
+	if err := cleanDataDir(dirLock); err != nil {
+		return fail(err)
+	}
 
 	listener, err := net.Listen("tcp", cfg.BitTorrentListenAddr)
 	if err != nil {
@@ -203,7 +218,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	log.Printf("listening on %s; handshakes are accepted from any source only for registered hashes; TCP/uTP connectivity and public-source discovery are enabled; demand-driven piece downloads are gated by connected masters and the bounded buffer",
 		listener.Addr())
 	log.Printf("plaintext peer handshakes are inspected and replayed into anacrolix; known-hash MSE connections are delegated to it")
-	log.Printf("master peers (availability and uploads): %s; all other peers are swarm (no availability, no uploads); ephemeral disk piece buffer: %d bytes at %s; max torrents: %d",
+	log.Printf("master peers (availability and uploads): %s; all other peers are swarm (no availability, no uploads); disk-backed piece buffer: %d bytes at %s (retained until next startup cleanup); max torrents: %d",
 		cfg.masterAllowlistString(), buffer.Stats().CapacityBytes, buffer.path, cfg.MaxActiveTorrents)
 	log.Printf("control api listening on %s (PUT /torrents/<hash>); each request supplies its lease",
 		apiListener.Addr())
@@ -249,7 +264,7 @@ func (a *app) Close() []error {
 }
 
 // run starts the app and blocks until ctx is cancelled, then closes all resources. dataRoot is the
-// test-only override described on startApp; production passes an empty value and uses cfg.CacheDir.
+// test-only override described on startApp; production passes an empty value and uses cfg.DataDir.
 func run(ctx context.Context, cfg Config, dataRoot string) error {
 	a, err := startApp(cfg, dataRoot)
 	if err != nil {
