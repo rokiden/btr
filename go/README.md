@@ -1,8 +1,12 @@
-# Go hash-on-handshake prototype
+# VPS-Assisted qBittorrent Relay
 
-A minimal inbound BitTorrent peer using `anacrolix/torrent`. Its custom TCP listener reads the standard 68-byte plaintext handshake, and if the info hash is already registered, returns the **same buffered connection** to anacrolix. Handshakes never create torrents.
+A Go VPS-side relay that helps a home qBittorrent client obtain missing torrent pieces. The home controller registers each torrent, its tracker tiers, and an expiring lease through the control API **before** asking qBittorrent to connect. Incoming BitTorrent handshakes never create sessions.
 
-This is a prototype, not the relay. Hash registration is accepted only from allowlisted source IPs, caps registered torrents, enables TCP/uTP connectivity and public-source discovery (trackers, DHT, and PEX), and schedules piece downloads from connected-master demand within a bounded piece buffer. Each BitTorrent peer is classified by its remote IP: masters (`-allow`) may receive piece availability and piece uploads; every other peer is swarm and receives neither. Torrent metadata may still be exchanged. Connections that cannot be judged as plaintext are passed to anacrolix as possible MSE: a first byte other than 0x13, a 0x13 start whose protocol name does not match, or a 0x13 start that is still incomplete at the inspection deadline. These never create a torrent, and anacrolix refuses MSE for hashes it does not hold. The relay closes a socket without handing it on when a complete plaintext handshake names an unregistered hash, when it ends before a first byte or a complete candidate arrives, when no byte arrives before the inspection deadline, or when its pool is full at accept.
+The relay tracks connected masters' piece availability and downloads only pieces missing from at least one master into a strictly bounded shared buffer. Peers whose source IP is in `-allow` are masters: they receive piece availability and may download buffered pieces. Other peers are swarm sources: they may provide downloads but receive no piece availability or piece data. Once metadata is known and every connected master has every piece, the relay drops the whole session; sessions also end when their leases expire.
+
+## Incoming peer connections
+
+The custom TCP listener reads the standard 68-byte plaintext handshake and, for a registered hash, returns the **same buffered connection** to anacrolix. Connections that cannot be judged as plaintext are passed to anacrolix as possible MSE: a first byte other than 0x13, a 0x13 start whose protocol name does not match, or a 0x13 start that is still incomplete at the inspection deadline. These handshakes never create a session, and anacrolix refuses MSE for hashes it does not hold. The relay closes a socket without handing it on when a complete plaintext handshake names an unregistered hash, when it ends before a first byte or a complete candidate arrives, when no byte arrives before the inspection deadline, or when its pool is full at accept.
 
 ## Development setup
 
