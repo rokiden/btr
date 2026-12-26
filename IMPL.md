@@ -189,3 +189,12 @@ For each step, append:
 - Review: initial independent review found the stale-snapshot race; FIFO synchronized snapshots and deterministic queued-event tests fixed it. Final independent review found no blockers. Non-blocking note: a PUT that wins the registry mutex before completion teardown may return `200` immediately before that session is dropped; the subsequent PUT creates a fresh session (`201`). This ordering is documented; the controller should stop renewals after completion.
 - Checks passed from `go/`: focused completion/snapshot tests repeated up to 100 times, focused completion tests under `-race`, full `go test -count=1 ./...`, full `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `gofmt -l .` (clean), and `git diff --check`.
 - User review: the user selected full session drop on completion. Implementation commit: `97369bf` (`feat(go): drop completed torrent sessions`).
+
+## Step 14 — Document operations and run final checks
+
+- Implementers: `coder-ds` sessions `01a2b1d1-b7e0-7128-8610-f27825d8bce1` (documentation audit) and `01a2b224-068d-7128-8610-f28537e3f22f` (completion and operational follow-ups).
+- Reviewer: independent read-only `twin` session `01a2b226-35b1-7128-8610-f2870846d711`; final review approved with no blockers.
+- Changes: `go/README.md` now documents every configuration flag/default and key validation constraints, run/help/build commands, graceful shutdown and signal-forwarding caveat, UDP uTP/DHT firewall requirement, control API request/status and lease/completion behavior, localhost metrics, and tests. The current brief was clarified for completion-triggered session teardown and added as `vps_assisted_qbittorrent_relay_brief.md`.
+- Review follow-ups: clarified the `PUT`/completion race, pinned piece lifetime, client-wide `DropMutuallyCompletePeers` scope, 1–65535 listener ports, buffer rounding, allowlist union limitation, omitted `memstats`, and shell signals ignored on entry. The 413 phrase was aligned with Go's response status text.
+- Checks passed from `go/`: `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `gofmt -l .` (clean), `git diff --check`, `./run.sh -h`, `go run . -h`, and `go build -o /tmp/btr-go-peer-step14 .`. Manual launch/scrape/SIGTERM cleanup was also verified by the implementer.
+- User review: skipped per the user's explicit workflow instruction. Documentation commit: `b9e9692` (`docs(go): complete relay operations guide`).

@@ -23,7 +23,27 @@ The `require` line keeps the upstream version `v1.66.2` as the fork's base versi
 
 ## Run
 
-`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all IPv4 interfaces are intended. `-metrics-listen` defaults to `127.0.0.1:9100` and must be an explicit loopback IP literal; non-loopback and unspecified addresses are rejected before any listener or storage is created. The metrics listener is separate from the control API and BitTorrent listeners.
+From `go/`, `./run.sh -h` (or `go run . -h`) prints the flag usage and exits 0. To build a standalone binary, run `go build -o /tmp/btr-go-peer .`.
+
+Configuration flags:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-listen` | required | BitTorrent TCP listen address as `IP:port` (IP literal; `0.0.0.0:port` for all IPv4 interfaces). A UDP socket for uTP/DHT uses the same address and port. |
+| `-api-listen` | required | Control API listen address as `IP:port` (IP literal; must not be unspecified). |
+| `-metrics-listen` | `127.0.0.1:9100` | Metrics listen address as `IP:port` (loopback IP literal only). |
+| `-allow` | `127.0.0.1/32,::1/128` | Comma-separated master peer CIDRs; also the control API allowlist. At least one is required; individual `/0` and IPv4-mapped `/96` entries are rejected. |
+| `-max-torrents` | `8` | Maximum active torrent sessions; at least 1. |
+| `-handshake-timeout` | `5s` | Incoming handshake inspection deadline and library handshake timeout; positive. |
+| `-max-buffer-bytes` | `268435456` (256 MiB) | Hard cap on piece buffer bytes across all torrents, rounded down to whole 16 KiB blocks; at least one block. |
+| `-global-download-bytes-per-sec` | `26214400` (25 MiB/s) | Shared peer download limit in bytes/sec; positive. |
+| `-global-upload-bytes-per-sec` | `52428800` (50 MiB/s) | Shared upload limit for piece data sent to masters, in bytes/sec; positive. |
+| `-debug` | `false` | Enable anacrolix debug logs. |
+| `-wire-debug` | `false` | Log each peer-wire message without payload contents. |
+
+`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). All listener ports must be integers from 1 to 65535; port 0 and hostnames are rejected. Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all IPv4 interfaces are intended. The relay binds a UDP socket on the `-listen` address and port for uTP and DHT, so allow both TCP and UDP there. `-metrics-listen` defaults to `127.0.0.1:9100` and must be an explicit loopback IP literal; non-loopback and unspecified addresses are rejected before any listener or storage is created. The metrics listener is separate from the control API and BitTorrent listeners.
+
+`-max-buffer-bytes` capacity is rounded down to a whole number of 16 KiB piece blocks; the remainder below one block is unused, and a value below one block is rejected. `-allow` validation checks each CIDR entry: it rejects a single `/0` entry and a single IPv4-mapped `/96` entry, but does not detect a union of entries that together cover every address (for example two halves of the IPv4 space). Keep `-allow` to explicit master CIDRs.
 
 For the current host-network test, the host has `10.89.0.1` on the same network as qBittorrent (`10.89.0.209`). Bind only that interface and allow qBittorrent's source IP:
 
@@ -31,13 +51,15 @@ For the current host-network test, the host has `10.89.0.1` on the same network 
 ./run.sh -listen 10.89.0.1:51413 -api-listen 10.89.0.1:51414 -allow 10.89.0.209/32 -debug -wire-debug
 ```
 
-`run.sh` builds the relay into a temporary directory under `BTR_TMP_ROOT` (default `/tmp`) and removes it on exit. SIGINT, SIGTERM, and SIGHUP sent to `run.sh` are forwarded to the relay for a clean shutdown.
+`run.sh` builds the relay into a temporary directory under `BTR_TMP_ROOT` (default `/tmp`) and removes it on exit. `run.sh` forwards SIGINT, SIGTERM, and SIGHUP to the relay for a clean shutdown, unless the signal was already ignored when `run.sh` started: bash cannot trap an inherited ignored signal, such as SIGINT for a background job started by a non-interactive shell or SIGHUP under `nohup`. Send SIGTERM to stop `run.sh` reliably.
+
+On SIGINT, SIGTERM, or SIGHUP, the relay shuts down the metrics and control API HTTP servers, drops registered sessions (closing peer connections and storage handles; unpinned buffered pieces return to the pool immediately and pinned pieces are released when their readers close), closes the torrent client, handshake listener, and remaining listeners, and removes its temporary storage directory. `run.sh` also removes its build directory when the child exits. There is no `DELETE` API: to end one session without stopping the process, stop renewing its lease and let it expire.
 
 **Peer-data rate limits.** `-global-download-bytes-per-sec` (default 25 MiB/s) caps the peer-wire bytes read from every peer connection, master and swarm alike. `-global-upload-bytes-per-sec` (default 50 MiB/s) caps piece data sent to peers, which in practice means masters, since swarm peers receive no piece data. Each is one limiter shared by all connections, not a per-class limit. Values are bytes per second and must be positive. Tracker and DHT traffic is not charged to either limit. The download burst is one second of rate, with a 1 MiB minimum, so a cold start can exceed the rate by up to one burst. The upload burst is the largest peer request the library accepts (1 MiB by default), so every accepted request fits in one reservation.
 
 Registration is the only way to create a torrent: the control API below, through the internal registry (`torrent_registry.go`). Sessions get a fixed-capacity piece buffer, a tracker list, `-max-torrents` enforcement, and demand-driven piece downloads; uploads are governed by the peer class policy. An incoming handshake never creates a session; a complete plaintext handshake for an unregistered hash is closed, from any source.
 
-**Demand scheduling and piece retention.** A registered session requests only pieces that at least one currently connected master lacks, once metadata is known. With no connected masters, the relay requests no pieces and does not treat the empty master set as completion. The scheduler narrows requested pieces to those whose full piece reservation fits in the remaining buffer capacity, and pauses or cancels new demand under backpressure; the fixed pool remains a hard cap with no overflow storage. Each completed piece stays buffered until every currently connected master has it and any in-flight master upload has drained, then its slot is returned to the pool. Disconnecting a master removes its demand; a reconnect contributes only its fresh bitfield. Incomplete partial pieces whose demand disappears are kept (with further writes blocked) because the library has no API to reset its received-chunk bookkeeping for a released partial piece; they resume if demand returns or are freed when the session is dropped. A stale partial can therefore hold its full piece reservation indefinitely while the lease is renewed, pausing demand elsewhere when the buffer is full.
+**Demand scheduling and piece retention.** A registered session requests only pieces that at least one currently connected master lacks, once metadata is known. With no connected masters, the relay requests no pieces and does not treat the empty master set as completion. Once metadata is known and at least one master is connected, if every currently connected master reports every piece, the relay drops the entire session immediately: it closes peer connections and storage handles, returns unpinned buffered pieces to the pool immediately, releases pinned pieces when their readers close, asks trackers to send `stopped`, and removes the session. The completion decision is serialized with the availability event queue: every master add, claim, or close already queued before the check is applied and all-masters-complete is revalidated before the target is removed, so a stale `Snapshot` cannot drop the session. This completion drop is not a lease expiry and does not increment `btr_leases_expired_total`. The client-wide `DropMutuallyCompletePeers` setting is `false`, so the library does not automatically drop mutually complete peers of any class before the relay's own teardown; this keeps masters connected so the final master report always triggers the drop (its scope is client-wide, not master-only). Completion teardown and a `PUT` serialize on the registry mutex: a `PUT` that takes the mutex before teardown may return `200` and then have that same session dropped by the teardown, while a `PUT` after teardown finds no session and creates a fresh one (`201`). The home controller should stop renewing the lease after completion. The scheduler narrows requested pieces to those whose full piece reservation fits in the remaining buffer capacity, and pauses or cancels new demand under backpressure; the fixed pool remains a hard cap with no overflow storage. Each completed piece stays buffered until every currently connected master has it and any in-flight master upload has drained, then its slot is returned to the pool. Disconnecting a master removes its demand; a reconnect contributes only its fresh bitfield. Incomplete partial pieces whose demand disappears are kept (with further writes blocked) because the library has no API to reset its received-chunk bookkeeping for a released partial piece; they resume if demand returns or are freed when the session is dropped. A stale partial can therefore hold its full piece reservation indefinitely while the lease is renewed, pausing demand elsewhere when the buffer is full.
 
 **Incoming TCP handshakes.** Each TCP socket is inspected in its own goroutine. Pending TCP sockets are bounded by two pools: 4 slots for sources in `-allow` and 16 for all others. A socket that finds its pool full is closed at once, before inspection. The relay closes a socket without handing it to anacrolix in these cases, and frees its slot before the close:
 - a complete plaintext handshake that names an unregistered hash;
@@ -54,7 +76,7 @@ The library's own limit is 128 pending handshakes and 8 per IP. For incoming TCP
 
 - **Control API (`-api-listen`):** firewall this port so only the controller's WireGuard address can reach it. `-allow` is also checked in the app, but it is not a substitute for a firewall.
 - **Metrics (`-metrics-listen`):** binds a loopback address only and serves `/metrics`; it is not reachable on the public BitTorrent or WireGuard listeners. Firewall or local access controls still protect other local processes if needed.
-- **BitTorrent port (`-listen`):** do not restrict it to the master. The brief requires public peer sources, so the port accepts public TCP and uTP peers and the relay announces registered sessions to configured trackers, DHT, and PEX. A public peer can connect manually to a registered hash, so the port's reachability is not a discovery control. Public peers remain download sources only: the peer class policy never advertises availability or uploads piece data to them.
+- **BitTorrent port (`-listen`):** do not restrict it to the master. Allow both TCP and UDP on this port: TCP carries incoming peer wire and UDP is the shared uTP/DHT socket on the same address and port. The brief requires public peer sources, so the port accepts public TCP and uTP peers and the relay announces registered sessions to configured trackers, DHT, and PEX. A public peer can connect manually to a registered hash, so the port's reachability is not a discovery control. Public peers remain download sources only: the peer class policy never advertises availability or uploads piece data to them.
 - **Peer classes are the access control for BitTorrent.** `-allow` marks masters, which may receive piece availability and piece uploads. Every other peer is swarm (or unknown) and receives neither, whatever its source. The class policy does not restrict downloads from public sources.
 - **Firewall rules** protect unrelated services on the host and limit exposure. They do not separate masters from swarm peers on the BitTorrent port.
 
@@ -103,7 +125,7 @@ Errors return `{"error": "<message>"}` with `Content-Type: application/json`.
 | `403 Forbidden` | Source IP is not in `-allow`. Checked before the path, method, or body. |
 | `404 Not Found` | Path is not `/torrents/<hash>`. |
 | `405 Method Not Allowed` | Method other than `PUT`; the response has `Allow: PUT`. |
-| `413 Content Too Large` | Body exceeds 65536 bytes. |
+| `413 Request Entity Too Large` | Body exceeds 65536 bytes. |
 | `415 Unsupported Media Type` | `Content-Type` is missing or is not `application/json` (parameters such as `charset` are allowed). |
 | `503 Service Unavailable` | `-max-torrents` active sessions already exist for a new hash, or the server is shutting down. Updates to existing sessions still succeed at the limit. |
 | `500 Internal Server Error` | Unexpected registration failure. |
@@ -115,11 +137,12 @@ A rejected request changes nothing: it creates no session, does not change track
 - A repeated `PUT` with the same or a different body is safe. It returns `200`, keeps the session, its torrent, its buffered pieces, and its peer connections, replaces the tracker list, and sets the lease to now plus the request's `lease_seconds`.
 - Renew by repeating the `PUT` before `lease_expires_at`. Schedule renewals from that deadline with margin, because it is the VPS clock.
 - Concurrent `PUT`s for the same hash are serialized: exactly one creates the session (`201`) and the others update it (`200`). Each response reports the state its own request produced.
-- Lease expiry: a session expires when the clock reaches `lease_expires_at`. A `PUT` that arrives strictly before the deadline renews the session. A `PUT` at or after it finds the session expired and creates a new one (`201`). Expiry drops the torrent, closes its peer connections, returns its unpinned buffer pieces to the pool, and asks the torrent library to send each tracker a `stopped` announce. A piece that an upload still holds is freed when that upload ends.
+- Completion: once metadata is known and at least one master is connected, if every currently connected master reports every piece, the session is dropped immediately. Completion teardown and a `PUT` serialize on the registry mutex: a `PUT` that takes the mutex before teardown may return `200` and then be dropped by the teardown, while a `PUT` after teardown finds no session and creates a fresh session (`201`). The controller should stop renewals after completion. The completion drop is not counted as a lease expiry.
+- Lease expiry: a session expires when the clock reaches `lease_expires_at`. A `PUT` that arrives strictly before the deadline renews the session. A `PUT` at or after it finds the session expired and creates a new one (`201`). Expiry teardown closes the torrent's peer connections and storage handle; unpinned pieces return to the pool immediately, pinned pieces are released when their readers close (for example, when an in-flight upload ends), and the torrent library is asked to send each tracker a `stopped` announce.
   - The `stopped` announce is best-effort, not guaranteed. The library sends it asynchronously after the drop, and only if an announce to that tracker succeeded earlier and the most recent announce did not fail. The stop request itself may fail, and it is lost if the process exits first.
-  - A new session for the same hash can race it. The library keys announce state by info hash and tracker URL, not by info hash alone, so a `PUT` right after expiry may take over the pending `stopped` for the new session's announces, and the tracker may then see no `stopped` for the old session.
-  - Tracker URLs from each successful `PUT` are applied to the session. A tracker removed by a replacement `PUT` receives a best-effort `stopped`, and a dropped or expired session stops its active trackers. Public discovery (trackers, DHT, and PEX) is used only to find download sources; it does not grant swarm peers availability or piece uploads.
-- Stopping a relay is done by stopping renewals; there is no `DELETE`. The session ends at its deadline.
+  - A new session for the same hash can race it. The library keys announce state by info hash and tracker URL, not by info hash alone, so a `PUT` right after expiry or completion may take over the pending `stopped` for the new session's announces, and the tracker may then see no `stopped` for the old session.
+  - Tracker URLs from each successful `PUT` are applied to the session. A tracker removed by a replacement `PUT` receives a best-effort `stopped`, and a dropped, completed, or expired session stops its active trackers. Public discovery (trackers, DHT, and PEX) is used only to find download sources; it does not grant swarm peers availability or piece uploads.
+- Stopping a relay is done by stopping renewals; there is no `DELETE`. The session ends at its deadline or earlier if it completes.
 
 ### Controller ordering (required)
 
@@ -147,7 +170,7 @@ curl -sS -X PUT -H 'Content-Type: application/json' \
 curl -sS http://127.0.0.1:9100/metrics
 ```
 
-The endpoint exports anacrolix's expvar metrics through a Prometheus collector under `go_expvar` (for example `go_expvar{key0="torrent",...}`). Unbounded peer-controlled dynamic keys are filtered before value serialization or traversal: the `mseCryptoProvides` map and the `torrent` map's `Extended messages written for protocol ...` keys. Those keys are created from remote peer input and retained permanently by the fork's expvar maps, so exporting them would make Prometheus label cardinality unbounded. Other anacrolix expvars remain exported, including `torrent` counters whose peer-derived components are bounded (for example holepunch message type, address family, and direction) and the fork's bounded maps. The relay adds these metrics:
+The endpoint exports anacrolix's expvar metrics through a Prometheus collector under `go_expvar` (for example `go_expvar{key0="torrent",...}`). The top-level `memstats` expvar is intentionally omitted, like missinggo's collector. Unbounded peer-controlled dynamic keys are filtered before value serialization or traversal: the `mseCryptoProvides` map and the `torrent` map's `Extended messages written for protocol ...` keys. Those keys are created from remote peer input and retained permanently by the fork's expvar maps, so exporting them would make Prometheus label cardinality unbounded. Other anacrolix expvars remain exported, including `torrent` counters whose peer-derived components are bounded (for example holepunch message type, address family, and direction) and the fork's bounded maps. The relay adds these metrics:
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
@@ -159,8 +182,8 @@ The endpoint exports anacrolix's expvar metrics through a Prometheus collector u
 | `btr_buffer_pieces` | gauge | Admitted pieces. |
 | `btr_buffer_open_torrents` | gauge | Open buffer storage handles (active sessions). |
 | `btr_master_piece_demand_pieces` | gauge | Pieces missing from at least one connected master. |
-| `btr_active_leases` | gauge | Registered sessions whose leases have not expired. |
-| `btr_leases_expired_total` | counter | Sessions whose leases expired. |
+| `btr_active_leases` | gauge | Active registered sessions (not expired and not completed). |
+| `btr_leases_expired_total` | counter | Sessions whose leases expired; completion drops are not counted. |
 | `btr_peer_traffic_bytes_total` | counter | Peer-wire bytes, labelled by `class` (`master`, `swarm`, `unknown`) and `direction` (`received`, `sent`). |
 | `btr_public_upload_requests_total` | counter | Piece upload `Request` messages observed from public peer classes (`swarm`, `unknown`) before protocol validation. Production policy denies uploads to these classes; this is an attempt counter, not a count of confirmed policy-generated rejects. |
 
@@ -168,7 +191,7 @@ Metric labels are bounded to the fixed `class` and `direction` values above; pee
 
 Connection lifecycle, peer IDs, reserved bits, extension-handshake capabilities, registration, and close events are logged by default. With `-wire-debug`, BITFIELD messages log the decoded wire bits: their count, set-bit count, set ranges, and bitmap hex. The piece count is not logged, because a callback cannot read it, and bits past the piece count are spare. Other peer-wire messages log their type and sizes without payload contents. `-debug` enables anacrolix's internal debug output, which may include torrent names or metadata-derived text.
 
-Run checks from this directory:
+Run checks from this directory (`go/`):
 
 ```sh
 go test ./...
