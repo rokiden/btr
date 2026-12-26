@@ -341,7 +341,7 @@ func TestTorrentDropDisconnectsMastersAndClearsClaims(t *testing.T) {
 func TestStartAppWiresAvailabilityTracker(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.MasterAllowlist = testMasters(t)
-	a, err := startApp(cfg, t.TempDir())
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}

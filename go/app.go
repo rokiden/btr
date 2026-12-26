@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 
 	"github.com/anacrolix/torrent"
 	"golang.org/x/time/rate"
@@ -18,7 +19,7 @@ import (
 // the demand scheduler, the master availability tracker, the peer traffic sampler, the torrent client
 // (which marks itself closed, so anacrolix's accept loop stops once Accept fails), the handshake listener
 // (closing its pending sockets and its raw socket), the piece buffer, the BitTorrent listener, and then the
-// storage directory. The client does not close listeners passed to AddListener, so the handshake listener
+// per-run cache directory. The client does not close listeners passed to AddListener, so the handshake listener
 // is closed explicitly, after the client.
 type app struct {
 	cfg         Config
@@ -48,9 +49,13 @@ type app struct {
 	uploadLimiter   *rate.Limiter
 }
 
-// startApp validates cfg and acquires resources. dataRoot is the parent of the temporary storage
-// directory; an empty value uses the OS temporary directory. On failure, every resource acquired so
-// far is released before the error is returned.
+// startApp validates cfg and acquires resources. In production dataRoot must be empty, and the per-run
+// cache subdirectory is created under cfg.CacheDir. dataRoot is a test-only override for the cache
+// parent; when non-empty it replaces cfg.CacheDir so tests can isolate storage without mutating cfg.
+// Relative cache paths are resolved to absolute paths before creation for lifecycle safety. The
+// configured parent is created if absent with restrictive permissions for new directories, and only
+// the per-run child is removed on shutdown. On failure, every resource acquired so far is released
+// before the error is returned.
 func startApp(cfg Config, dataRoot string) (*app, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -61,9 +66,20 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		return nil, errors.Join(append([]error{err}, life.Close()...)...)
 	}
 
-	dataDir, err := os.MkdirTemp(dataRoot, "btr-go-peer-")
+	cacheDir := dataRoot
+	if cacheDir == "" {
+		cacheDir = cfg.CacheDir
+	}
+	cacheDir, err := filepath.Abs(cacheDir)
 	if err != nil {
-		return fail(fmt.Errorf("create storage dir: %w", err))
+		return fail(fmt.Errorf("resolve cache dir: %w", err))
+	}
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return fail(fmt.Errorf("create cache dir %s: %w", cacheDir, err))
+	}
+	dataDir, err := os.MkdirTemp(cacheDir, "btr-go-peer-")
+	if err != nil {
+		return fail(fmt.Errorf("create per-run cache dir in %s: %w", cacheDir, err))
 	}
 	life.add("storage dir", func() error { return os.RemoveAll(dataDir) })
 
@@ -232,7 +248,8 @@ func (a *app) Close() []error {
 	return a.lifecycle.Close()
 }
 
-// run starts the app and blocks until ctx is cancelled, then closes all resources.
+// run starts the app and blocks until ctx is cancelled, then closes all resources. dataRoot is the
+// test-only override described on startApp; production passes an empty value and uses cfg.CacheDir.
 func run(ctx context.Context, cfg Config, dataRoot string) error {
 	a, err := startApp(cfg, dataRoot)
 	if err != nil {

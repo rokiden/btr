@@ -21,8 +21,8 @@ const pieceBlockSize = 16 << 10
 // maxPieceBufferBlocks keeps the byte size of the backing file representable as an int.
 const maxPieceBufferBlocks = math.MaxInt / pieceBlockSize
 
-// pieceBufferFilePattern names the single ephemeral backing file created under the run's temporary
-// data directory. The file is always created fresh and removed when the buffer closes and all pinned
+// pieceBufferFilePattern names the single ephemeral backing file created under the run's cache
+// directory. The file is always created fresh and removed when the buffer closes and all pinned
 // readers have released their pieces.
 const pieceBufferFilePattern = "piece-buffer-*.bin"
 
@@ -44,7 +44,7 @@ var pieceZeroChunk = make([]byte, 256<<10)
 
 // pieceBuffer is a strictly bounded ephemeral-disk piece store shared by every torrent that uses it.
 //
-// One fixed-size backing file is created under the run's temporary data directory, sized to the
+// One fixed-size backing file is created under the run's cache directory, sized to the
 // requested capacity rounded down to whole blocks, and fully reserved up front. There is no overflow
 // storage and nothing persists across restarts. A piece reserves all of its blocks atomically on its
 // first write, so partially written pieces are charged their full length. Block IDs map to fixed file

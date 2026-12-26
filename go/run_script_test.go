@@ -56,14 +56,15 @@ func requireRunScriptTools(t *testing.T) {
 	}
 }
 
-// startRunScript starts ./run.sh with args. TMPDIR and BTR_TMP_ROOT point at root, so the build
-// directory and the relay's storage directory are both created under it. Call t.TempDir for root
-// before this, so the process-group kill below runs before the directory is removed.
+// startRunScript starts ./run.sh with args. BTR_TMP_ROOT points at root, so the build directory is
+// created under it. TMPDIR points at a separate directory to prove the relay cache is selected only
+// by -cache-dir, which callers pass explicitly under root. Call t.TempDir for root before this, so
+// the process-group kill below runs before the directory is removed.
 func startRunScript(t *testing.T, root string, extraEnv []string, args ...string) *runScript {
 	t.Helper()
 	r := &runScript{exited: make(chan struct{})}
 	r.cmd = exec.Command("bash", append([]string{"run.sh"}, args...)...)
-	r.cmd.Env = append(append(os.Environ(), "TMPDIR="+root, "BTR_TMP_ROOT="+root), extraEnv...)
+	r.cmd.Env = append(append(os.Environ(), "TMPDIR="+t.TempDir(), "BTR_TMP_ROOT="+root), extraEnv...)
 	r.cmd.Stdout = &r.out
 	r.cmd.Stderr = &r.out
 	r.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -138,15 +139,17 @@ func exitCode(t *testing.T, err error) int {
 	return exitErr.ExitCode()
 }
 
-// requireRunningDirs checks the two directories that exist while the relay runs: the build
-// directory holding the binary, and the relay's storage directory. Both must be under root.
-func requireRunningDirs(t *testing.T, root string) {
+// requireRunningDirs checks the two kinds of run directory while the relay runs: exactly one build
+// directory holding the binary under root (BTR_TMP_ROOT), and exactly one per-run cache child under
+// the explicit -cache-dir parent. The configured cache parent is distinct from the build directory.
+func requireRunningDirs(t *testing.T, root, cacheDir string) {
 	t.Helper()
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var builds, storages int
+	var builds int
+	cacheParentSeen := false
 	for _, e := range entries {
 		switch {
 		case strings.HasPrefix(e.Name(), "btr-go-peer-run."):
@@ -154,22 +157,65 @@ func requireRunningDirs(t *testing.T, root string) {
 				t.Fatalf("build dir %s has no binary: %v", e.Name(), err)
 			}
 			builds++
-		case strings.HasPrefix(e.Name(), "btr-go-peer-"):
-			storages++
+		case filepath.Join(root, e.Name()) == cacheDir && e.IsDir():
+			cacheParentSeen = true
 		default:
 			t.Fatalf("unexpected entry %s under %s", e.Name(), root)
 		}
 	}
-	if builds != 1 || storages != 1 {
-		t.Fatalf("under %s while running: %d build dirs and %d storage dirs, want 1 each", root, builds, storages)
+	if builds != 1 || !cacheParentSeen {
+		t.Fatalf("under %s while running: %d build dirs and cache parent present %t, want 1 and true", root, builds, cacheParentSeen)
 	}
+	cacheEntries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cacheEntries) != 1 || !strings.HasPrefix(cacheEntries[0].Name(), "btr-go-peer-") {
+		t.Fatalf("cache dir %s entries = %v, want one per-run btr-go-peer-* child", cacheDir, cacheEntries)
+	}
+	child := filepath.Join(cacheDir, cacheEntries[0].Name())
+	if filepath.Dir(child) == root {
+		t.Fatalf("per-run cache child %s is not under configured cache dir %s", child, cacheDir)
+	}
+	info, err := os.Stat(child)
+	if err != nil {
+		t.Fatalf("stat per-run cache child %s: %v", child, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("per-run cache child %s is not a directory", child)
+	}
+}
+
+// requireRunScriptCacheParentPreserved checks that shutdown removed the build directory and the
+// per-run cache child while leaving the configured cache parent directory in place and empty.
+func requireRunScriptCacheParentPreserved(t *testing.T, root, cacheDir string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(cacheDir) {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("entries under %s after shutdown = %v, want only cache parent %s", root, names, filepath.Base(cacheDir))
+	}
+	info, err := os.Stat(cacheDir)
+	if err != nil {
+		t.Fatalf("configured cache parent was removed on shutdown: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("configured cache parent %s is not a directory", cacheDir)
+	}
+	requireEmptyDir(t, cacheDir)
 }
 
 func TestRunScriptPropagatesChildExitStatusAndCleansDirs(t *testing.T) {
 	requireRunScriptTools(t)
 	root := t.TempDir()
 
-	r := startRunScript(t, root, nil, "-listen", "localhost:6881", "-api-listen", "127.0.0.1:51414")
+	r := startRunScript(t, root, nil, "-listen", "localhost:6881", "-api-listen", "127.0.0.1:51414", "-cache-dir", filepath.Join(root, "cache"))
 	if got := exitCode(t, r.wait(t, runScriptReadyTimeout)); got != 2 {
 		t.Fatalf("exit status = %d, want 2 (invalid configuration); output:\n%s", got, r.out.String())
 	}
@@ -185,12 +231,13 @@ func TestRunScriptForwardsSignalsToRelayAndCleansDirs(t *testing.T) {
 	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
 		t.Run(sig.String(), func(t *testing.T) {
 			root := t.TempDir()
+			cacheDir := filepath.Join(root, "cache")
 			btAddr := freeLoopbackAddr(t)
 			apiAddr := freeLoopbackAddr(t)
 
-			r := startRunScript(t, root, nil, "-listen", btAddr, "-api-listen", apiAddr, "-allow", "127.0.0.1/32")
+			r := startRunScript(t, root, nil, "-listen", btAddr, "-api-listen", apiAddr, "-cache-dir", cacheDir, "-allow", "127.0.0.1/32")
 			r.waitForOutput(t, "listening on", runScriptReadyTimeout)
-			requireRunningDirs(t, root)
+			requireRunningDirs(t, root, cacheDir)
 
 			if err := r.cmd.Process.Signal(sig); err != nil {
 				t.Fatal(err)
@@ -204,7 +251,7 @@ func TestRunScriptForwardsSignalsToRelayAndCleansDirs(t *testing.T) {
 			}
 			requireNotListening(t, btAddr)
 			requireNotListening(t, apiAddr)
-			requireEmptyDir(t, root)
+			requireRunScriptCacheParentPreserved(t, root, cacheDir)
 		})
 	}
 }
@@ -213,7 +260,7 @@ func TestRunScriptRemovesDirsWhenBuildFails(t *testing.T) {
 	requireRunScriptTools(t)
 	root := t.TempDir()
 
-	r := startRunScript(t, root, []string{"GOFLAGS=-mod=bogus"}, "-listen", "127.0.0.1:6881", "-api-listen", "127.0.0.1:51414")
+	r := startRunScript(t, root, []string{"GOFLAGS=-mod=bogus"}, "-listen", "127.0.0.1:6881", "-api-listen", "127.0.0.1:51414", "-cache-dir", filepath.Join(root, "cache"))
 	if got := exitCode(t, r.wait(t, runScriptReadyTimeout)); got != 1 {
 		t.Fatalf("exit status = %d, want 1 (build failure); output:\n%s", got, r.out.String())
 	}

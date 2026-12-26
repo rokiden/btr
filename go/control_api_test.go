@@ -573,7 +573,7 @@ func TestControlConcurrentSameHashCreatesOnce(t *testing.T) {
 // a retry, an unknown-hash handshake that must not create a torrent, and a known-hash handshake.
 func TestControlAPIOverRealListeners(t *testing.T) {
 	cfg := testConfig(t)
-	a, err := startApp(cfg, t.TempDir())
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
@@ -634,7 +634,7 @@ func TestControlAPIOverRealListeners(t *testing.T) {
 func TestControlAPIRejectsUnauthorizedSourceOverRealListener(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.MasterAllowlist = mustParseCIDRs(t, "10.0.0.0/8")
-	a, err := startApp(cfg, t.TempDir())
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}

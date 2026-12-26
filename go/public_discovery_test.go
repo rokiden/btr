@@ -266,7 +266,7 @@ func TestPublicTrackerDiscoveryAndMetadataExchange(t *testing.T) {
 
 	cfg := testConfig(t)
 	cfg.MaxBufferBytes = int64(4 * testPieceLength)
-	a, err := startApp(cfg, t.TempDir())
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
@@ -335,7 +335,7 @@ func TestPublicUTPConnectionExchangesMetadata(t *testing.T) {
 	tt := newMemTorrent(t, 2)
 	cfg := testConfig(t)
 	cfg.MaxBufferBytes = int64(4 * testPieceLength)
-	a, err := startApp(cfg, t.TempDir())
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}

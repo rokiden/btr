@@ -4,11 +4,12 @@
 #   ./run.sh [client options]
 #
 # Examples:
-#   ./run.sh -listen 10.89.0.1:51413 -api-listen 10.89.0.1:51414 -allow 10.89.0.209/32
-#   ./run.sh -listen 10.89.0.1:51413 -api-listen 10.89.0.1:51414 -allow 10.89.0.209/32 -debug -wire-debug
+#   ./run.sh -listen 10.89.0.1:51413 -api-listen 10.89.0.1:51414 -cache-dir /var/cache/btr-go-peer -allow 10.89.0.209/32
+#   ./run.sh -listen 10.89.0.1:51413 -api-listen 10.89.0.1:51414 -cache-dir /var/cache/btr-go-peer -allow 10.89.0.209/32 -debug -wire-debug
 #
 # Env optional:
-#   BTR_TMP_ROOT — parent of the temporary build directory (default: /tmp)
+#   BTR_TMP_ROOT — parent of the temporary build directory only (default: /tmp); the relay cache is
+#                  selected solely by the required -cache-dir flag
 #
 # Functions:
 #   die            MESSAGE  print an error to stderr and exit 1

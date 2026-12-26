@@ -60,7 +60,7 @@ func requireAggregateCap(t *testing.T, elapsed time.Duration, total, burst, byte
 // startRateTestApp starts the app for cfg and closes it at cleanup. It waits for the BitTorrent listener.
 func startRateTestApp(t *testing.T, cfg Config) *app {
 	t.Helper()
-	a, err := startApp(cfg, t.TempDir())
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}

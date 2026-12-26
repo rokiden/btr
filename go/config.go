@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ const (
 type Config struct {
 	BitTorrentListenAddr      string
 	ControlAPIListenAddr      string
+	CacheDir                  string
 	MetricsListenAddr         string
 	MasterAllowlist           []*net.IPNet
 	MaxActiveTorrents         int
@@ -44,10 +46,10 @@ type Config struct {
 	disableDHT bool
 }
 
-// DefaultConfig returns the default configuration. BitTorrentListenAddr and ControlAPIListenAddr have
-// no default: they are left empty and Validate reports them as required. The metrics listener defaults
-// to loopback but is configurable; the master allowlist defaults to loopback, and the buffer and global
-// limits follow the recommended profile in the longer research document.
+// DefaultConfig returns the default configuration. BitTorrentListenAddr, ControlAPIListenAddr, and
+// CacheDir have no default: they are left empty and Validate reports them as required. The metrics
+// listener defaults to loopback but is configurable; the master allowlist defaults to loopback, and the
+// buffer and global limits follow the recommended profile in the longer research document.
 func DefaultConfig() Config {
 	masters, err := parseCIDRs(defaultMasterAllowlist)
 	if err != nil {
@@ -82,6 +84,7 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 	fs.SetOutput(output)
 	fs.StringVar(&cfg.BitTorrentListenAddr, "listen", cfg.BitTorrentListenAddr, "required: BitTorrent TCP listen address as IP:port (IP literal; 0.0.0.0:port for all IPv4 interfaces)")
 	fs.StringVar(&cfg.ControlAPIListenAddr, "api-listen", cfg.ControlAPIListenAddr, "required: control API address as IP:port; must be a specific WireGuard interface address")
+	fs.StringVar(&cfg.CacheDir, "cache-dir", cfg.CacheDir, "required: parent directory for the per-run ephemeral piece-buffer cache")
 	fs.StringVar(&cfg.MetricsListenAddr, "metrics-listen", cfg.MetricsListenAddr, "metrics address as IP:port (IP literal; default is loopback)")
 	fs.StringVar(&allow, "allow", allow, "comma-separated master peer CIDRs (also the control API allowlist)")
 	fs.IntVar(&cfg.MaxActiveTorrents, "max-torrents", cfg.MaxActiveTorrents, "maximum active torrents")
@@ -104,6 +107,13 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("-allow: %w", err)
 	}
 	cfg.MasterAllowlist = masters
+	if strings.TrimSpace(cfg.CacheDir) != "" {
+		abs, err := filepath.Abs(cfg.CacheDir)
+		if err != nil {
+			return Config{}, fmt.Errorf("-cache-dir: %w", err)
+		}
+		cfg.CacheDir = abs
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -128,6 +138,9 @@ func (c Config) Validate() error {
 	metricsIP, metricsPort, metricsErr := parseIPPort("-metrics-listen", c.MetricsListenAddr)
 	if metricsErr != nil {
 		errs = append(errs, metricsErr)
+	}
+	if strings.TrimSpace(c.CacheDir) == "" {
+		errs = append(errs, errors.New("-cache-dir is required: pass an explicit directory path"))
 	}
 	if btErr == nil && apiErr == nil && metricsErr == nil {
 		// Exact duplicate endpoints are rejected here; overlapping wildcard binds are left to the OS.

@@ -36,6 +36,7 @@ func testConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := DefaultConfig()
 	cfg.disableDHT = true
+	cfg.CacheDir = t.TempDir()
 	cfg.BitTorrentListenAddr = freeLoopbackAddr(t)
 	for {
 		cfg.ControlAPIListenAddr = freeLoopbackAddr(t)
@@ -50,10 +51,10 @@ func testConfig(t *testing.T) Config {
 }
 
 func TestStartAppCloseReleasesAllResources(t *testing.T) {
-	root := t.TempDir()
 	cfg := testConfig(t)
+	root := cfg.CacheDir
 
-	a, err := startApp(cfg, root)
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
@@ -133,7 +134,6 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 }
 
 func TestStartAppAPIListenFailureReleasesResources(t *testing.T) {
-	root := t.TempDir()
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -141,10 +141,11 @@ func TestStartAppAPIListenFailureReleasesResources(t *testing.T) {
 	defer occupied.Close()
 
 	cfg := testConfig(t)
+	root := cfg.CacheDir
 	cfg.ControlAPIListenAddr = occupied.Addr().String()
 	btAddr := cfg.BitTorrentListenAddr
 
-	if _, err := startApp(cfg, root); err == nil || !strings.Contains(err.Error(), "listen on") {
+	if _, err := startApp(cfg, ""); err == nil || !strings.Contains(err.Error(), "listen on") {
 		t.Fatalf("startApp error = %v, want control API listen failure", err)
 	}
 	requireEmptyDir(t, root)
@@ -152,7 +153,6 @@ func TestStartAppAPIListenFailureReleasesResources(t *testing.T) {
 }
 
 func TestStartAppMetricsListenFailureReleasesResources(t *testing.T) {
-	root := t.TempDir()
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -160,11 +160,12 @@ func TestStartAppMetricsListenFailureReleasesResources(t *testing.T) {
 	defer occupied.Close()
 
 	cfg := testConfig(t)
+	root := cfg.CacheDir
 	cfg.MetricsListenAddr = occupied.Addr().String()
 	btAddr := cfg.BitTorrentListenAddr
 	apiAddr := cfg.ControlAPIListenAddr
 
-	if _, err := startApp(cfg, root); err == nil || !strings.Contains(err.Error(), "listen on") {
+	if _, err := startApp(cfg, ""); err == nil || !strings.Contains(err.Error(), "listen on") {
 		t.Fatalf("startApp error = %v, want metrics listen failure", err)
 	}
 	requireEmptyDir(t, root)
@@ -173,9 +174,9 @@ func TestStartAppMetricsListenFailureReleasesResources(t *testing.T) {
 }
 
 func TestAPIServeFailureStopsApp(t *testing.T) {
-	root := t.TempDir()
 	cfg := testConfig(t)
-	a, err := startApp(cfg, root)
+	root := cfg.CacheDir
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
@@ -201,9 +202,9 @@ func TestAPIServeFailureStopsApp(t *testing.T) {
 }
 
 func TestMetricsServeFailureStopsApp(t *testing.T) {
-	root := t.TempDir()
 	cfg := testConfig(t)
-	a, err := startApp(cfg, root)
+	root := cfg.CacheDir
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
@@ -229,9 +230,9 @@ func TestMetricsServeFailureStopsApp(t *testing.T) {
 }
 
 func TestHandshakeListenerFailureStopsApp(t *testing.T) {
-	root := t.TempDir()
 	cfg := testConfig(t)
-	a, err := startApp(cfg, root)
+	root := cfg.CacheDir
+	a, err := startApp(cfg, "")
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
@@ -257,30 +258,29 @@ func TestHandshakeListenerFailureStopsApp(t *testing.T) {
 }
 
 func TestStartAppRequiresExplicitListenAddresses(t *testing.T) {
-	root := t.TempDir()
 	cfg := testConfig(t)
+	root := cfg.CacheDir
 	cfg.BitTorrentListenAddr = ""
 	cfg.ControlAPIListenAddr = ""
 
-	if _, err := startApp(cfg, root); err == nil || !strings.Contains(err.Error(), "-listen is required") || !strings.Contains(err.Error(), "-api-listen is required") {
+	if _, err := startApp(cfg, ""); err == nil || !strings.Contains(err.Error(), "-listen is required") || !strings.Contains(err.Error(), "-api-listen is required") {
 		t.Fatalf("startApp error = %v, want both missing-address errors", err)
 	}
 	requireEmptyDir(t, root)
 }
 
 func TestStartAppInvalidConfigAcquiresNothing(t *testing.T) {
-	root := t.TempDir()
 	cfg := testConfig(t)
+	root := cfg.CacheDir
 	cfg.MaxBufferBytes = 0
 
-	if _, err := startApp(cfg, root); err == nil || !strings.Contains(err.Error(), "-max-buffer-bytes") {
+	if _, err := startApp(cfg, ""); err == nil || !strings.Contains(err.Error(), "-max-buffer-bytes") {
 		t.Fatalf("startApp error = %v, want -max-buffer-bytes validation error", err)
 	}
 	requireEmptyDir(t, root)
 }
 
 func TestStartAppListenFailureReleasesStorage(t *testing.T) {
-	root := t.TempDir()
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -288,22 +288,116 @@ func TestStartAppListenFailureReleasesStorage(t *testing.T) {
 	defer occupied.Close()
 
 	cfg := testConfig(t)
+	root := cfg.CacheDir
 	cfg.BitTorrentListenAddr = occupied.Addr().String()
 
-	if _, err := startApp(cfg, root); err == nil || !strings.Contains(err.Error(), "listen on") {
+	if _, err := startApp(cfg, ""); err == nil || !strings.Contains(err.Error(), "listen on") {
 		t.Fatalf("startApp error = %v, want listen failure", err)
 	}
 	requireEmptyDir(t, root)
 }
 
-func TestRunClosesResourcesWhenContextCancelled(t *testing.T) {
-	root := t.TempDir()
+func TestStartAppRejectsMissingCacheDir(t *testing.T) {
 	cfg := testConfig(t)
+	root := cfg.CacheDir
+	cfg.CacheDir = ""
+
+	_, err := startApp(cfg, "")
+	if err == nil || !strings.Contains(err.Error(), "-cache-dir is required") {
+		t.Fatalf("startApp error = %v, want -cache-dir validation error", err)
+	}
+	requireEmptyDir(t, root)
+
+	// The test-only dataRoot override must not bypass required configuration validation.
+	overrideRoot := t.TempDir()
+	if _, err := startApp(cfg, overrideRoot); err == nil || !strings.Contains(err.Error(), "-cache-dir is required") {
+		t.Fatalf("startApp with override error = %v, want -cache-dir validation error", err)
+	}
+	requireEmptyDir(t, overrideRoot)
+}
+
+func TestStartAppCreatesCacheParentAndPreservesItOnClose(t *testing.T) {
+	base := t.TempDir()
+	cfg := testConfig(t)
+	cfg.CacheDir = filepath.Join(base, "nested", "cache")
+
+	a, err := startApp(cfg, "")
+	if err != nil {
+		t.Fatalf("startApp: %v", err)
+	}
+	if got, want := filepath.Dir(a.dataDir), cfg.CacheDir; got != want {
+		t.Fatalf("per-run cache dir parent = %s, want %s", got, want)
+	}
+	if baseName := filepath.Base(a.dataDir); !strings.HasPrefix(baseName, "btr-go-peer-") {
+		t.Fatalf("per-run cache dir name = %q, want btr-go-peer-*", baseName)
+	}
+	for _, dir := range []string{filepath.Join(base, "nested"), cfg.CacheDir} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat newly created cache parent %s: %v", dir, err)
+		}
+		if got, want := info.Mode().Perm(), os.FileMode(0o700); got != want {
+			t.Fatalf("newly created cache parent %s mode = %o, want %o", dir, got, want)
+		}
+	}
+	if entries, err := os.ReadDir(cfg.CacheDir); err != nil || len(entries) != 1 {
+		t.Fatalf("entries under cache parent = %d (err %v), want 1", len(entries), err)
+	}
+
+	if errs := a.Close(); len(errs) != 0 {
+		t.Fatalf("Close() = %v, want no errors", errs)
+	}
+	info, err := os.Stat(cfg.CacheDir)
+	if err != nil {
+		t.Fatalf("configured cache parent was removed on shutdown: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("configured cache parent %s is not a directory", cfg.CacheDir)
+	}
+	requireEmptyDir(t, cfg.CacheDir)
+}
+
+func TestStartAppResolvesRelativeCacheDir(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "cache")
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t)
+	cfg.CacheDir = rel
+
+	a, err := startApp(cfg, "")
+	if err != nil {
+		t.Fatalf("startApp: %v", err)
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := filepath.Dir(a.dataDir); got != absTarget {
+		t.Fatalf("per-run cache dir parent = %s, want resolved absolute %s", got, absTarget)
+	}
+	if !filepath.IsAbs(a.dataDir) {
+		t.Fatalf("per-run cache dir = %s, want absolute path", a.dataDir)
+	}
+	if errs := a.Close(); len(errs) != 0 {
+		t.Fatalf("Close() = %v, want no errors", errs)
+	}
+	requireEmptyDir(t, absTarget)
+}
+
+func TestRunClosesResourcesWhenContextCancelled(t *testing.T) {
+	cfg := testConfig(t)
+	root := cfg.CacheDir
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- run(ctx, cfg, root) }()
+	go func() { errCh <- run(ctx, cfg, "") }()
 
 	waitForListener(t, cfg.BitTorrentListenAddr)
 	cancel()
@@ -321,11 +415,11 @@ func TestRunClosesResourcesWhenContextCancelled(t *testing.T) {
 }
 
 func TestRunRejectsInvalidConfigBeforeStarting(t *testing.T) {
-	root := t.TempDir()
 	cfg := testConfig(t)
+	root := cfg.CacheDir
 	cfg.MaxActiveTorrents = 0
 
-	err := run(context.Background(), cfg, root)
+	err := run(context.Background(), cfg, "")
 	if err == nil || !strings.Contains(err.Error(), "-max-torrents") {
 		t.Fatalf("run() = %v, want -max-torrents validation error", err)
 	}
