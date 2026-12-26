@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,10 +22,15 @@ const testBlock = pieceBlockSize
 
 func newTestPieceBuffer(t *testing.T, blocks int) *pieceBuffer {
 	t.Helper()
-	b, err := newPieceBuffer(int64(blocks) * pieceBlockSize)
+	b, err := newPieceBuffer(int64(blocks)*pieceBlockSize, t.TempDir())
 	if err != nil {
 		t.Fatalf("newPieceBuffer(%d blocks): %v", blocks, err)
 	}
+	t.Cleanup(func() {
+		if err := b.Close(); err != nil {
+			t.Errorf("piece buffer Close: %v", err)
+		}
+	})
 	return b
 }
 
@@ -70,9 +78,12 @@ func requireBufferInvariants(t *testing.T, b *pieceBuffer) {
 			t.Fatalf("block %d owned %d times, want exactly once", blk, c)
 		}
 	}
+	buf := make([]byte, pieceBlockSize)
 	for _, blk := range b.free {
-		start := blk * pieceBlockSize
-		if !bytes.Equal(b.slab[start:start+pieceBlockSize], make([]byte, pieceBlockSize)) {
+		if _, err := b.file.ReadAt(buf, int64(blk)*pieceBlockSize); err != nil {
+			t.Fatalf("read free block %d: %v", blk, err)
+		}
+		if !bytes.Equal(buf, make([]byte, pieceBlockSize)) {
 			t.Fatalf("free block %d holds stale data", blk)
 		}
 	}
@@ -87,27 +98,378 @@ func requireStats(t *testing.T, b *pieceBuffer, want BufferStats) {
 
 func TestPieceBufferConstructorBounds(t *testing.T) {
 	for _, bad := range []int64{-1, 0, testBlock - 1} {
-		if _, err := newPieceBuffer(bad); err == nil {
+		dir := t.TempDir()
+		if _, err := newPieceBuffer(bad, dir); err == nil {
 			t.Errorf("newPieceBuffer(%d) succeeded, want error", bad)
 		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("newPieceBuffer(%d) left files in %s: %v (err %v)", bad, dir, entries, err)
+		}
+	}
+	if _, err := newPieceBuffer(testBlock, ""); err == nil {
+		t.Fatal("newPieceBuffer with an empty directory succeeded, want error")
 	}
 
-	b, err := newPieceBuffer(3*testBlock + 5)
+	dir := t.TempDir()
+	b, err := newPieceBuffer(3*testBlock+5, dir)
 	if err != nil {
 		t.Fatalf("newPieceBuffer: %v", err)
 	}
+	defer func() {
+		if err := b.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
 	if got, want := b.Stats().CapacityBytes, int64(3*testBlock); got != want {
 		t.Fatalf("CapacityBytes = %d, want %d (rounded down, never up)", got, want)
 	}
 	requireBufferInvariants(t, b)
 }
 
+func TestPieceBufferBackingFileIsSingleFixedSizeAndRemovedOnClose(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newPieceBuffer(4*testBlock, dir)
+	if err != nil {
+		t.Fatalf("newPieceBuffer: %v", err)
+	}
+	if got := filepath.Dir(b.path); got != dir {
+		t.Fatalf("backing file dir = %s, want %s", got, dir)
+	}
+	info, err := os.Stat(b.path)
+	if err != nil {
+		t.Fatalf("stat backing file: %v", err)
+	}
+	if got, want := info.Size(), int64(4*testBlock); got != want {
+		t.Fatalf("backing file size = %d, want %d", got, want)
+	}
+	if got, want := info.Mode().Perm(), os.FileMode(0o600); got != want {
+		t.Fatalf("backing file mode = %o, want %o", got, want)
+	}
+	requireSingleEntry(t, dir)
+
+	h := openTestTorrent(t, b)
+	if _, err := testPiece(h, 0, testBlock).WriteAt(pattern(testBlock, 9), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := h.ReleasePiece(0); err != nil {
+		t.Fatalf("ReleasePiece: %v", err)
+	}
+	requireSingleEntry(t, dir)
+	info, err = os.Stat(b.path)
+	if err != nil {
+		t.Fatalf("stat backing file after release: %v", err)
+	}
+	if got, want := info.Size(), int64(4*testBlock); got != want {
+		t.Fatalf("backing file size after release = %d, want fixed %d", got, want)
+	}
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("backing file remains after Close: %v (err %v)", entries, err)
+	}
+	if !b.pathRemoved || !b.fileClosed {
+		t.Fatalf("Close state pathRemoved=%t fileClosed=%t, want both true", b.pathRemoved, b.fileClosed)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestPieceBufferCloseKeepsPinnedBackingFileUntilReaderCloses(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newPieceBuffer(2*testBlock, dir)
+	if err != nil {
+		t.Fatalf("newPieceBuffer: %v", err)
+	}
+	h := openTestTorrent(t, b)
+	p := testPiece(h, 0, 2*testBlock)
+	want := pattern(2*testBlock, 0x61)
+	if _, err := p.WriteAt(want, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	r, err := p.NewReader()
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close with pinned piece: %v", err)
+	}
+	// Deletion is deferred while a pinned reader exists, so even platforms that forbid unlinking
+	// open files cannot leave the backing file behind.
+	requireSingleEntry(t, dir)
+	if _, err := os.Stat(b.path); err != nil {
+		t.Fatalf("backing path missing before the pinned reader closed: %v", err)
+	}
+	if b.pathRemoved || b.fileClosed {
+		t.Fatalf("Close with pinned piece pathRemoved=%t fileClosed=%t, want both false", b.pathRemoved, b.fileClosed)
+	}
+	got := make([]byte, len(want))
+	if n, err := r.ReadAt(got, 0); n != len(got) || err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("pinned reader after buffer Close = %d, %v, data intact = %t", n, err, bytes.Equal(got, want))
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("reader Close: %v", err)
+	}
+	if !b.pathRemoved || !b.fileClosed {
+		t.Fatalf("final reader Close pathRemoved=%t fileClosed=%t, want both true", b.pathRemoved, b.fileClosed)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("backing path remains after final reader Close: %v (err %v)", entries, err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestPieceBufferReservationFailureCleansUpBackingFile(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		reserve     error
+		unsupported bool
+	}{
+		{
+			name:        "unsupported preallocation",
+			reserve:     fmt.Errorf("%w: fake filesystem", errPieceBufferPreallocateUnsupported),
+			unsupported: true,
+		},
+		{
+			name:    "insufficient space",
+			reserve: errors.New("fake fallocate failure: no space left on device"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			_, err := newPieceBufferWithReserve(4*testBlock, dir, func(*os.File, int64) error {
+				return tc.reserve
+			})
+			if err == nil {
+				t.Fatal("newPieceBufferWithReserve succeeded, want error")
+			}
+			if tc.unsupported && !errors.Is(err, errPieceBufferPreallocateUnsupported) {
+				t.Fatalf("error = %v, want unsupported preallocation error", err)
+			}
+			if !strings.Contains(err.Error(), "reserve") {
+				t.Fatalf("error = %v, want reservation context", err)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("failed reservation left files: %v (err %v)", entries, err)
+			}
+		})
+	}
+}
+
+func TestPieceBufferIOErrorsPropagateAndReleaseFailureKeepsReservation(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newPieceBuffer(testBlock, dir)
+	if err != nil {
+		t.Fatalf("newPieceBuffer: %v", err)
+	}
+	h := openTestTorrent(t, b)
+	p := testPiece(h, 0, testBlock)
+	if _, err := p.WriteAt(pattern(testBlock, 3), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// Force backing-file I/O failures by closing the descriptor underneath the buffer.
+	b.mu.Lock()
+	if err := b.file.Close(); err != nil {
+		b.mu.Unlock()
+		t.Fatalf("close backing fd: %v", err)
+	}
+	b.fileClosed = true
+	b.mu.Unlock()
+
+	if _, err := p.ReadAt(make([]byte, 4), 0); err == nil {
+		t.Fatal("ReadAt after backing-file failure succeeded, want error")
+	}
+	if _, err := p.WriteAt([]byte{1}, 0); err == nil {
+		t.Fatal("WriteAt after backing-file failure succeeded, want error")
+	}
+	if err := h.ReleasePiece(0); err == nil {
+		t.Fatal("ReleasePiece after backing-file failure succeeded, want error")
+	}
+	requireStats(t, b, BufferStats{
+		CapacityBytes: testBlock,
+		UsedBytes:     testBlock,
+		ReservedBytes: testBlock,
+		Pieces:        1,
+		OpenTorrents:  1,
+	})
+	if err := b.Close(); err == nil {
+		t.Fatal("Close after release failure succeeded, want error")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("failed Close left backing file: %v (err %v)", entries, err)
+	}
+	if got := b.Stats(); got.Pieces != 0 || got.UsedBytes != 0 {
+		t.Fatalf("Close did not drop unreachable unpinned piece: %+v", got)
+	}
+}
+
+func TestPieceBufferPartialZeroFailureQuarantinesCompletePiece(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newPieceBuffer(2*testBlock, dir)
+	if err != nil {
+		t.Fatalf("newPieceBuffer: %v", err)
+	}
+	t.Cleanup(func() {
+		b.mu.Lock()
+		b.writeAt = nil
+		b.mu.Unlock()
+		if err := b.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	h := openTestTorrent(t, b)
+	p := testPiece(h, 0, 2*testBlock)
+	want := pattern(2*testBlock, 0x5A)
+	if _, err := p.WriteAt(want, 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := p.MarkComplete(); err != nil {
+		t.Fatalf("MarkComplete: %v", err)
+	}
+	if got := p.Completion(); !got.Ok || !got.Complete {
+		t.Fatalf("Completion before failure = %+v, want complete", got)
+	}
+
+	injected := errors.New("injected partial zero failure")
+	b.mu.Lock()
+	b.writeAt = func(data []byte, off int64) (int, error) {
+		// Zero only the first block, then fail: the complete piece is now partially overwritten.
+		n, err := b.file.WriteAt(data[:min(len(data), pieceBlockSize)], off)
+		if err != nil {
+			return n, err
+		}
+		return n, injected
+	}
+	b.mu.Unlock()
+
+	existed, err := h.RetirePiece(0)
+	if !existed || err == nil || !errors.Is(err, injected) {
+		t.Fatalf("RetirePiece = existed %t, err %v; want existed and injected I/O error", existed, err)
+	}
+
+	// Prove the backing file really was partially zeroed before the failure.
+	raw := make([]byte, 2*testBlock)
+	if _, err := b.file.ReadAt(raw, 0); err != nil {
+		t.Fatalf("read raw backing file: %v", err)
+	}
+	if !allZero(raw[:pieceBlockSize]) {
+		t.Fatal("first block was not partially zeroed before the injected failure")
+	}
+	if !bytes.Equal(raw[pieceBlockSize:], want[pieceBlockSize:]) {
+		t.Fatal("second block changed despite the injected failure in the first block")
+	}
+
+	b.mu.Lock()
+	b.writeAt = nil
+	b.mu.Unlock()
+
+	st := h.pieceStatus(0)
+	if !st.Buffered || st.Complete || !st.Invalid || st.Pinned {
+		t.Fatalf("piece status after partial zero failure = %+v, want buffered, incomplete, invalid, unpinned", st)
+	}
+	if got := p.Completion(); !got.Ok || got.Complete {
+		t.Fatalf("Completion after partial zero failure = %+v, want known incomplete", got)
+	}
+	if _, err := p.ReadAt(make([]byte, 4), 0); !errors.Is(err, errPieceInvalid) {
+		t.Fatalf("ReadAt after partial zero failure error = %v, want errPieceInvalid", err)
+	}
+	if _, err := p.NewReader(); !errors.Is(err, errPieceInvalid) {
+		t.Fatalf("NewReader after partial zero failure error = %v, want errPieceInvalid", err)
+	}
+	if err := p.MarkComplete(); !errors.Is(err, errPieceInvalid) {
+		t.Fatalf("MarkComplete after partial zero failure error = %v, want errPieceInvalid", err)
+	}
+	if _, err := p.WriteAt([]byte{1}, 0); err == nil {
+		t.Fatal("WriteAt after partial zero failure succeeded, want rejection")
+	}
+}
+
+func TestPieceBufferFailedReleaseAndRetireDoNotNotify(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newPieceBuffer(testBlock, dir)
+	if err != nil {
+		t.Fatalf("newPieceBuffer: %v", err)
+	}
+	h := openTestTorrent(t, b)
+	p := testPiece(h, 0, testBlock)
+	if _, err := p.WriteAt(pattern(testBlock, 5), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	notifications := 0
+	b.setOnChange(func() { notifications++ })
+	notifications = 0
+
+	// Close the backing descriptor to force persistent I/O failures in release and zeroing.
+	b.mu.Lock()
+	if err := b.file.Close(); err != nil {
+		b.mu.Unlock()
+		t.Fatalf("close backing fd: %v", err)
+	}
+	b.fileClosed = true
+	b.mu.Unlock()
+
+	if err := h.ReleasePiece(0); err == nil {
+		t.Fatal("ReleasePiece with backing-file I/O failure succeeded, want error")
+	}
+	if notifications != 0 {
+		t.Fatalf("failed ReleasePiece notifications = %d, want 0", notifications)
+	}
+
+	existed, err := h.RetirePiece(0)
+	if err == nil {
+		t.Fatal("RetirePiece with backing-file I/O failure succeeded, want error")
+	}
+	if !existed {
+		t.Fatal("RetirePiece reported no existing reservation, want true")
+	}
+	if notifications != 0 {
+		t.Fatalf("failed RetirePiece notifications = %d, want 0", notifications)
+	}
+
+	requireStats(t, b, BufferStats{
+		CapacityBytes: testBlock,
+		UsedBytes:     testBlock,
+		ReservedBytes: testBlock,
+		Pieces:        1,
+		OpenTorrents:  1,
+	})
+	if err := b.Close(); err == nil {
+		t.Fatal("Close after failed releases succeeded, want error")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("failed Close left backing file: %v (err %v)", entries, err)
+	}
+}
+
+func requireSingleEntry(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("%s has %d entries %v, want one backing file", dir, len(entries), entries)
+	}
+}
+
 func TestPieceBufferDefaultConfigCapacityIsExact(t *testing.T) {
 	want := DefaultConfig().MaxBufferBytes
-	b, err := newPieceBuffer(want)
+	b, err := newPieceBuffer(want, t.TempDir())
 	if err != nil {
 		t.Fatalf("newPieceBuffer(%d): %v", want, err)
 	}
+	defer func() {
+		if err := b.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
 	requireStats(t, b, BufferStats{CapacityBytes: want, FreeBytes: want})
 }
 

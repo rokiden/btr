@@ -81,6 +81,7 @@ func (r *torrentRegistry) setScheduler(scheduler *demandScheduler) {
 		return
 	}
 	scheduler.setOnSessionComplete(func(s *torrentSession) { r.dropCompletedSession(s) })
+	scheduler.setOnSessionFailure(func(s *torrentSession, err error) { r.dropFailedSession(s, err) })
 	for _, s := range r.sessions {
 		scheduler.addSession(s)
 	}
@@ -249,6 +250,26 @@ func (r *torrentRegistry) dropCompletedSession(s *torrentSession) bool {
 	return true
 }
 
+// dropFailedSession drops s after its storage reported a non-retryable retirement I/O failure. It
+// verifies that s is still the registered session for its hash, so a stale failure callback cannot
+// remove an expiry replacement or a later PUT's new session. The failure is not a lease expiry, so
+// expiredLeases is not incremented. It reports whether s was dropped.
+func (r *torrentRegistry) dropFailedSession(s *torrentSession, cause error) bool {
+	if s == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.syncLocked()
+	if r.closed || r.sessions[s.infoHash] != s {
+		return false
+	}
+	log.Printf("torrent session storage failure: hash=%x: %v; dropping session", s.infoHash, cause)
+	r.removeLocked(s)
+	r.armLocked(now)
+	return true
+}
+
 // Close drops every session, stops the expiry timer, and rejects later registrations. It is idempotent.
 // A timer callback that is already running finds the registry closed and does nothing.
 func (r *torrentRegistry) Close() error {
@@ -357,7 +378,9 @@ func (r *torrentRegistry) removeLocked(s *torrentSession) {
 		r.scheduler.removeSession(s)
 	}
 	s.torrent.Drop()
-	s.storage.Close()
+	if err := s.storage.Close(); err != nil {
+		log.Printf("torrent %x: release storage on drop: %v", s.infoHash, err)
+	}
 }
 
 // watchMetadata enforces the piece-length limit once metadata is known. Before that the length is

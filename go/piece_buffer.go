@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"sync"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -17,8 +18,13 @@ import (
 // It equals the BitTorrent request chunk size.
 const pieceBlockSize = 16 << 10
 
-// maxPieceBufferBlocks keeps the byte size of the slab representable as an int.
+// maxPieceBufferBlocks keeps the byte size of the backing file representable as an int.
 const maxPieceBufferBlocks = math.MaxInt / pieceBlockSize
+
+// pieceBufferFilePattern names the single ephemeral backing file created under the run's temporary
+// data directory. The file is always created fresh and removed when the buffer closes and all pinned
+// readers have released their pieces.
+const pieceBufferFilePattern = "piece-buffer-*.bin"
 
 var (
 	errBufferFull       = errors.New("piece buffer capacity exhausted")
@@ -26,33 +32,48 @@ var (
 	errPieceBlocked     = errors.New("piece writes are blocked")
 	errPieceNotBuffered = errors.New("piece has no buffer reservation")
 	errPieceComplete    = errors.New("piece is complete; call MarkNotComplete before writing")
+	errPieceInvalid     = errors.New("piece data is invalid")
 	errPieceRange       = errors.New("piece access outside piece bounds")
 	errTorrentClosed    = errors.New("buffer torrent is closed")
 	errReaderClosed     = errors.New("piece reader is closed")
 	errBufferClosed     = errors.New("piece buffer is closed")
 )
 
-// pieceBuffer is a strictly bounded in-memory piece store shared by every torrent that uses it.
+// pieceZeroChunk is written over freed blocks before they return to the free list.
+var pieceZeroChunk = make([]byte, 256<<10)
+
+// pieceBuffer is a strictly bounded ephemeral-disk piece store shared by every torrent that uses it.
 //
-// The slab is allocated once, sized to the requested capacity rounded down to whole blocks. There is
-// no overflow storage. A piece reserves all of its blocks atomically on its first write, so partially
-// written pieces are charged their full length. Freed blocks are zeroed before they return to the
-// free list, so a reserved block never exposes data from an earlier piece.
+// One fixed-size backing file is created under the run's temporary data directory, sized to the
+// requested capacity rounded down to whole blocks, and fully reserved up front. There is no overflow
+// storage and nothing persists across restarts. A piece reserves all of its blocks atomically on its
+// first write, so partially written pieces are charged their full length. Block IDs map to fixed file
+// offsets; freed blocks are zeroed before they return to the free list, so a reserved block never
+// exposes data from an earlier piece.
 //
 // A piece with an active reader is pinned: it cannot be released, cannot be written, and its blocks
-// cannot be reused until the last reader closes.
+// cannot be reused until the last reader closes. Buffer Close defers unlinking the backing-file path
+// and closing its descriptor while any pinned piece remains, so in-flight readers remain valid.
 //
 // pieceBuffer implements storage.ClientImpl. Every OpenTorrent call creates a new handle identity, so
 // pieces admitted through a closed handle are never visible to a later open of the same info hash.
 type pieceBuffer struct {
-	mu       sync.RWMutex
-	slab     []byte
+	mu   sync.RWMutex
+	file *os.File
+	path string
+	// blocks is the fixed capacity in 16 KiB blocks. Block N lives at file offset N*pieceBlockSize.
 	blocks   int
-	free     []int // stack of free block indices; every free block is zeroed
+	free     []int // stack of free block indices; every free block is zeroed on disk
 	pieces   map[pieceKey]*bufferedPiece
 	torrents map[uint64]struct{} // open handles
 	lastID   uint64
 	closed   bool // guarded by mu; no new handles after Close
+
+	fileClosed  bool // guarded by mu; backing file descriptor is closed
+	pathRemoved bool // guarded by mu; backing file path is unlinked
+
+	// writeAt is nil in production. Tests use it to inject deterministic partial I/O failures.
+	writeAt func([]byte, int64) (int, error)
 
 	capacityBytes   int64
 	capacityFunc    func() (int64, bool)
@@ -73,10 +94,11 @@ type pieceKey struct {
 }
 
 type bufferedPiece struct {
-	blocks   []int // slab block indices owned by this piece, in piece order
+	blocks   []int // backing-file block indices owned by this piece, in piece order
 	length   int64
 	complete bool
-	pins     int // active readers
+	invalid  bool // quarantined after any release started; never serve or reuse
+	pins     int  // active readers
 }
 
 // BufferStats is a point-in-time view of the pool. Byte fields are multiples of pieceBlockSize and
@@ -91,9 +113,15 @@ type BufferStats struct {
 	OpenTorrents  int   // open torrent handles
 }
 
-// newPieceBuffer allocates the fixed slab for maxBytes, rounded down to whole blocks. It fails if the
-// rounded capacity is zero, so a configured limit is never exceeded by rounding up.
-func newPieceBuffer(maxBytes int64) (*pieceBuffer, error) {
+// newPieceBuffer creates the fixed-size backing file in dir for maxBytes, rounded down to whole
+// blocks, and reserves its full capacity up front. It fails if the rounded capacity is zero, so a
+// configured limit is never exceeded by rounding up. On failure no backing file is left behind.
+func newPieceBuffer(maxBytes int64, dir string) (*pieceBuffer, error) {
+	return newPieceBufferWithReserve(maxBytes, dir, reservePieceBufferFile)
+}
+
+// newPieceBufferWithReserve is newPieceBuffer with an injectable reservation step for tests.
+func newPieceBufferWithReserve(maxBytes int64, dir string, reserve func(*os.File, int64) error) (*pieceBuffer, error) {
 	blocks := maxBytes / pieceBlockSize
 	if blocks < 1 {
 		return nil, fmt.Errorf("piece buffer capacity %d bytes is below one %d-byte block", maxBytes, pieceBlockSize)
@@ -101,14 +129,49 @@ func newPieceBuffer(maxBytes int64) (*pieceBuffer, error) {
 	if blocks > maxPieceBufferBlocks {
 		return nil, fmt.Errorf("piece buffer capacity %d bytes is too large", maxBytes)
 	}
+	if dir == "" {
+		return nil, errors.New("piece buffer directory is required")
+	}
 	n := int(blocks)
+	capacity := int64(n) * pieceBlockSize
+
+	file, err := os.CreateTemp(dir, pieceBufferFilePattern)
+	if err != nil {
+		return nil, fmt.Errorf("create piece buffer backing file in %s: %w", dir, err)
+	}
+	path := file.Name()
+	fail := func(err error) (*pieceBuffer, error) {
+		closeErr := file.Close()
+		removeErr := os.Remove(path)
+		errs := []error{err}
+		if closeErr != nil {
+			errs = append(errs, fmt.Errorf("close piece buffer backing file %s: %w", path, closeErr))
+		}
+		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove piece buffer backing file %s: %w", path, removeErr))
+		}
+		return nil, errors.Join(errs...)
+	}
+
+	if err := reserve(file, capacity); err != nil {
+		return fail(fmt.Errorf("reserve %d bytes for piece buffer backing file %s: %w", capacity, path, err))
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return fail(fmt.Errorf("stat piece buffer backing file %s: %w", path, err))
+	}
+	if info.Size() != capacity {
+		return fail(fmt.Errorf("piece buffer backing file %s has size %d, want %d", path, info.Size(), capacity))
+	}
+
 	b := &pieceBuffer{
-		slab:          make([]byte, n*pieceBlockSize),
+		file:          file,
+		path:          path,
 		blocks:        n,
 		free:          make([]int, n),
 		pieces:        make(map[pieceKey]*bufferedPiece),
 		torrents:      make(map[uint64]struct{}),
-		capacityBytes: int64(n) * pieceBlockSize,
+		capacityBytes: capacity,
 	}
 	// Pop order is ascending block index.
 	for i := range b.free {
@@ -171,17 +234,67 @@ func (b *pieceBuffer) OpenTorrent(_ context.Context, _ *metainfo.Info, _ metainf
 }
 
 // Close closes every open handle, releasing its unpinned pieces, and rejects later opens. Pinned pieces
-// keep their blocks until their readers close, so Close never frees memory a reader can still reach.
-// It is idempotent.
+// keep their blocks, the backing-file path, and its descriptor until their readers close, so Close
+// never frees data a reader can still reach. The path is unlinked and the descriptor closed once no
+// pieces remain. It is idempotent.
 func (b *pieceBuffer) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
 	b.closed = true
 	b.torrents = make(map[uint64]struct{})
+	var errs []error
 	for k, piece := range b.pieces {
-		if piece.pins == 0 {
-			b.releaseLocked(k, piece)
+		if piece.pins != 0 {
+			continue
 		}
+		if err := b.releaseLocked(k, piece); err != nil {
+			errs = append(errs, fmt.Errorf("release piece %d: %w", k.index, err))
+			// The buffer is closing and this piece is unreachable: no handle is open and no reader
+			// pins it. Drop it even though zeroing failed; the backing path will be cleaned up and
+			// these blocks are never reused.
+			delete(b.pieces, k)
+		}
+	}
+	if len(b.pieces) == 0 {
+		if err := b.cleanupBackingFileLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// cleanupBackingFileLocked unlinks the backing-file path and closes the descriptor once no pieces
+// remain. It is deferred while pinned pieces remain, so platforms that forbid unlinking an open file
+// still remove the file after the final pinned reader closes. The caller holds b.mu.
+func (b *pieceBuffer) cleanupBackingFileLocked() error {
+	if len(b.pieces) != 0 {
+		return nil
+	}
+	var errs []error
+	if !b.pathRemoved {
+		if err := os.Remove(b.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove piece buffer backing file %s: %w", b.path, err))
+		} else {
+			b.pathRemoved = true
+		}
+	}
+	if err := b.closeFileLocked(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// closeFileLocked closes the backing-file descriptor exactly once. The caller holds b.mu.
+func (b *pieceBuffer) closeFileLocked() error {
+	if b.fileClosed {
+		return nil
+	}
+	b.fileClosed = true
+	if err := b.file.Close(); err != nil {
+		return fmt.Errorf("close piece buffer backing file %s: %w", b.path, err)
 	}
 	return nil
 }
@@ -200,6 +313,7 @@ type bufferTorrent struct {
 type pieceBufferStatus struct {
 	Buffered bool
 	Complete bool
+	Invalid  bool
 	Pinned   bool
 }
 
@@ -212,7 +326,7 @@ func (t *bufferTorrent) pieceStatus(index int) pieceBufferStatus {
 	if !ok {
 		return pieceBufferStatus{}
 	}
-	return pieceBufferStatus{Buffered: true, Complete: piece.complete, Pinned: piece.pins > 0}
+	return pieceBufferStatus{Buffered: true, Complete: piece.complete && !piece.invalid, Invalid: piece.invalid, Pinned: piece.pins > 0}
 }
 
 // openTorrent creates a handle. It fails after Close.
@@ -255,14 +369,15 @@ func (t *bufferTorrent) ReleasePiece(index int) error {
 		b.mu.Unlock()
 		return errPieceInUse
 	}
+	var err error
 	if ok {
-		b.releaseLocked(k, piece)
+		err = b.releaseLocked(k, piece)
 	}
 	b.mu.Unlock()
-	if ok {
+	if ok && err == nil {
 		b.notifyChanged()
 	}
-	return nil
+	return err
 }
 
 // RetirePiece releases the piece if present and blocks future writes and admission for index until
@@ -283,14 +398,14 @@ func (t *bufferTorrent) RetirePiece(index int) (existed bool, err error) {
 	}
 	t.blocked[index] = struct{}{}
 	if ok {
-		b.releaseLocked(k, piece)
+		err = b.releaseLocked(k, piece)
 		existed = true
 	}
 	b.mu.Unlock()
-	if existed {
+	if existed && err == nil {
 		b.notifyChanged()
 	}
-	return existed, nil
+	return existed, err
 }
 
 // BlockPieceWrites rejects future writes and first-write admission for index while keeping any
@@ -330,17 +445,22 @@ func (t *bufferTorrent) Close() error {
 	}
 	delete(b.torrents, t.id)
 	released := 0
+	var errs []error
 	for k, piece := range b.pieces {
-		if k.torrent == t.id && piece.pins == 0 {
-			b.releaseLocked(k, piece)
-			released++
+		if k.torrent != t.id || piece.pins != 0 {
+			continue
 		}
+		if err := b.releaseLocked(k, piece); err != nil {
+			errs = append(errs, fmt.Errorf("release piece %d: %w", k.index, err))
+			continue
+		}
+		released++
 	}
 	b.mu.Unlock()
 	if released > 0 {
 		b.notifyChanged()
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // bufferPiece implements storage.PieceImpl and storage.PieceReaderer for one piece of one handle.
@@ -367,6 +487,9 @@ func (p *bufferPiece) ReadAt(data []byte, off int64) (int, error) {
 	piece, ok := b.pieces[p.key()]
 	if !ok {
 		return 0, errPieceNotBuffered
+	}
+	if piece.invalid {
+		return 0, errPieceInvalid
 	}
 	return b.readLocked(piece, data, off)
 }
@@ -401,6 +524,10 @@ func (p *bufferPiece) WriteAt(data []byte, off int64) (int, error) {
 		}
 		admitted = true
 	}
+	if piece.invalid {
+		b.mu.Unlock()
+		return 0, errPieceInvalid
+	}
 	if piece.pins > 0 {
 		b.mu.Unlock()
 		return 0, errPieceInUse
@@ -409,12 +536,12 @@ func (p *bufferPiece) WriteAt(data []byte, off int64) (int, error) {
 		b.mu.Unlock()
 		return 0, errPieceComplete
 	}
-	b.transferLocked(piece, data, off, true)
+	n, err := b.transferLocked(piece, data, off, true)
 	b.mu.Unlock()
 	if admitted {
 		b.notifyChanged()
 	}
-	return len(data), nil
+	return n, err
 }
 
 // MarkComplete records that the piece passed verification. It does not change the charged bytes.
@@ -425,6 +552,10 @@ func (p *bufferPiece) MarkComplete() error {
 	if !ok {
 		b.mu.Unlock()
 		return errPieceNotBuffered
+	}
+	if piece.invalid {
+		b.mu.Unlock()
+		return errPieceInvalid
 	}
 	piece.complete = true
 	b.mu.Unlock()
@@ -454,7 +585,7 @@ func (p *bufferPiece) Completion() storage.Completion {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	piece, ok := b.pieces[p.key()]
-	return storage.Completion{Ok: true, Complete: ok && piece.complete}
+	return storage.Completion{Ok: true, Complete: ok && piece.complete && !piece.invalid}
 }
 
 // NewReader pins the piece for an in-flight upload until the returned reader is closed. The library
@@ -470,6 +601,9 @@ func (p *bufferPiece) NewReader() (storage.PieceReader, error) {
 	piece, ok := b.pieces[k]
 	if !ok {
 		return nil, errPieceNotBuffered
+	}
+	if piece.invalid {
+		return nil, errPieceInvalid
 	}
 	piece.pins++
 	return &pieceReader{buf: b, key: k, piece: piece}, nil
@@ -491,6 +625,9 @@ func (r *pieceReader) ReadAt(data []byte, off int64) (int, error) {
 	if r.closed {
 		return 0, errReaderClosed
 	}
+	if r.piece.invalid {
+		return 0, errPieceInvalid
+	}
 	return r.buf.readLocked(r.piece, data, off)
 }
 
@@ -506,14 +643,26 @@ func (r *pieceReader) Close() error {
 	r.closed = true
 	r.piece.pins--
 	unpinned := r.piece.pins == 0
+	var err error
 	if _, open := b.torrents[r.key.torrent]; !open && unpinned {
-		b.releaseLocked(r.key, r.piece)
+		err = b.releaseLocked(r.key, r.piece)
+		if err != nil && b.closed {
+			// The buffer is already closed. This reader was the last reference to the piece, so
+			// drop the unreachable reservation even if zeroing failed and clean up the path and
+			// descriptor once no other pinned pieces remain.
+			delete(b.pieces, r.key)
+			if len(b.pieces) == 0 {
+				if cleanupErr := b.cleanupBackingFileLocked(); cleanupErr != nil {
+					err = errors.Join(err, cleanupErr)
+				}
+			}
+		}
 	}
 	b.mu.Unlock()
 	if unpinned {
 		b.notifyChanged()
 	}
-	return nil
+	return err
 }
 
 // admitLocked reserves every block for a piece of the given length, or none. The caller holds the
@@ -534,15 +683,78 @@ func (b *pieceBuffer) admitLocked(k pieceKey, length int64) (*bufferedPiece, err
 	return piece, nil
 }
 
-// releaseLocked zeroes the piece's blocks, returns them to the free list, and removes the piece. The
-// caller holds the write lock and has checked that the piece is not pinned.
-func (b *pieceBuffer) releaseLocked(k pieceKey, piece *bufferedPiece) {
+// releaseLocked zeroes the piece's blocks on disk, returns them to the free list, and removes the
+// piece. Before zeroing starts the piece is invalidated and marked incomplete: zeroing may partially
+// overwrite the blocks before an I/O error, so failed releases stay quarantined and cannot be served
+// or reused. The caller holds the write lock and has checked that the piece is not pinned.
+func (b *pieceBuffer) releaseLocked(k pieceKey, piece *bufferedPiece) error {
+	piece.invalid = true
+	piece.complete = false
+	if err := b.zeroBlocksLocked(piece.blocks); err != nil {
+		return err
+	}
 	for _, block := range piece.blocks {
-		start := block * pieceBlockSize
-		clear(b.slab[start : start+pieceBlockSize])
 		b.free = append(b.free, block)
 	}
 	delete(b.pieces, k)
+	if b.closed && len(b.pieces) == 0 {
+		return b.cleanupBackingFileLocked()
+	}
+	return nil
+}
+
+// zeroBlocksLocked overwrites the piece's blocks with zeros on disk, coalescing adjacent block IDs
+// into contiguous writes. On error, no block has been returned to the free list. The caller holds
+// the write lock.
+func (b *pieceBuffer) zeroBlocksLocked(blocks []int) error {
+	for i := 0; i < len(blocks); {
+		start := blocks[i]
+		count := 1
+		j := i + 1
+		for j < len(blocks) {
+			prev, cur := blocks[j-1], blocks[j]
+			if cur != prev+1 && cur != prev-1 {
+				break
+			}
+			if cur < start {
+				start = cur
+			}
+			count++
+			j++
+		}
+		off := int64(start) * pieceBlockSize
+		length := int64(count) * pieceBlockSize
+		if err := b.zeroDiskRangeLocked(off, length); err != nil {
+			return err
+		}
+		i = j
+	}
+	return nil
+}
+
+// writeFileAtLocked writes data through the test-injectable hook when present. The caller holds the
+// write lock.
+func (b *pieceBuffer) writeFileAtLocked(data []byte, off int64) (int, error) {
+	if b.writeAt != nil {
+		return b.writeAt(data, off)
+	}
+	return b.file.WriteAt(data, off)
+}
+
+// zeroDiskRangeLocked writes zeros over [off, off+length) in chunks. The caller holds the write lock.
+func (b *pieceBuffer) zeroDiskRangeLocked(off, length int64) error {
+	for done := int64(0); done < length; {
+		chunk := min(int64(len(pieceZeroChunk)), length-done)
+		n, err := b.writeFileAtLocked(pieceZeroChunk[:chunk], off+done)
+		if err != nil {
+			return fmt.Errorf("zero piece buffer range at offset %d: %w", off+done, err)
+		}
+		if n != int(chunk) {
+			return fmt.Errorf("zero piece buffer range at offset %d: %w", off+done, io.ErrShortWrite)
+		}
+		done += int64(n)
+	}
+	return nil
 }
 
 // readLocked copies piece bytes at off into data. The caller holds the read or write lock.
@@ -557,25 +769,46 @@ func (b *pieceBuffer) readLocked(piece *bufferedPiece, data []byte, off int64) (
 		return 0, io.EOF
 	}
 	n := min(int64(len(data)), piece.length-off)
-	b.transferLocked(piece, data[:n], off, false)
+	written, err := b.transferLocked(piece, data[:n], off, false)
+	if err != nil {
+		return written, err
+	}
 	if n < int64(len(data)) {
 		return int(n), io.EOF
 	}
 	return int(n), nil
 }
 
-// transferLocked copies between data and the piece's blocks, starting at piece offset off. The caller
-// has already checked that the range lies inside the piece. Writes require the write lock.
-func (b *pieceBuffer) transferLocked(piece *bufferedPiece, data []byte, off int64, write bool) {
-	for done := 0; done < len(data); {
+// transferLocked copies between data and the piece's blocks in the backing file, starting at piece
+// offset off. The caller has already checked that the range lies inside the piece. Writes require the
+// write lock. It returns the number of bytes transferred and any I/O error.
+func (b *pieceBuffer) transferLocked(piece *bufferedPiece, data []byte, off int64, write bool) (int, error) {
+	done := 0
+	for done < len(data) {
 		pos := off + int64(done)
 		block := piece.blocks[pos/pieceBlockSize]
 		start := block*pieceBlockSize + int(pos%pieceBlockSize)
-		end := block*pieceBlockSize + pieceBlockSize
+		fileOff := int64(start)
+		chunk := min(len(data)-done, pieceBlockSize-int(pos%pieceBlockSize))
 		if write {
-			done += copy(b.slab[start:end], data[done:])
+			n, err := b.writeFileAtLocked(data[done:done+chunk], fileOff)
+			done += n
+			if err != nil {
+				return done, fmt.Errorf("write piece buffer at offset %d: %w", fileOff, err)
+			}
+			if n != chunk {
+				return done, fmt.Errorf("write piece buffer at offset %d: %w", fileOff, io.ErrShortWrite)
+			}
 		} else {
-			done += copy(data[done:], b.slab[start:end])
+			n, err := b.file.ReadAt(data[done:done+chunk], fileOff)
+			done += n
+			if err != nil {
+				return done, fmt.Errorf("read piece buffer at offset %d: %w", fileOff, err)
+			}
+			if n != chunk {
+				return done, fmt.Errorf("read piece buffer at offset %d: %w", fileOff, io.ErrUnexpectedEOF)
+			}
 		}
 	}
+	return done, nil
 }

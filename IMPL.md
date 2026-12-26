@@ -207,3 +207,13 @@ For each step, append:
 - Reviewer: independent read-only `twin` session `01a2b231-fd78-7128-8610-f28a463aae44`; approved with no blockers.
 - Checks passed from `go/`: focused configurable-listener tests repeated 10 times, `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `gofmt -l .` (clean), `git diff --check`, `./run.sh -h`, `go run . -h`, and `go build -o /tmp/btr-go-peer-metrics-final .`.
 - User review: skipped per the explicit instruction to continue implementation without review pauses. Implementation and notes are part of the same commit.
+
+## Disk-backed piece-buffer follow-up
+
+- User asked to move the bounded piece pool from an in-memory slab to disk.
+- Changes: `go/piece_buffer.go` now stores pieces in one fixed-size, preallocated ephemeral file under the per-run temporary directory. Linux `fallocate` is required; unsupported platforms/filesystems or insufficient space fail startup instead of falling back to sparse or zero-filled files. Set `TMPDIR` to a disk-backed container mount when the default temp path is memory-backed. Files and directories are removed during shutdown; pinned readers retain a valid open descriptor until they close. Filesystem I/O may still use reclaimable kernel page cache, so the pool is no longer a Go-heap allocation but does not eliminate RAM use.
+- Safety: freed blocks are zeroed before reuse. If zeroing fails after partially writing, the piece is quarantined; storage operations reject it, the scheduler refreshes the library completion cache, and the affected session is dropped without incrementing the lease-expiry counter. Failed release operations do not wake the scheduler in a retry loop.
+- Tests: added reservation and failure-cleanup coverage, Linux allocated-block checks, pinned-reader shutdown cleanup, partial-zero corruption quarantine, and scheduler session teardown on retirement I/O failure.
+- Review: independent read-only `twin` session `01a2b299-e977-7128-8610-f29b3350aec7` approved the final changes with no blockers. Earlier review findings on reservation guarantees, pinned cleanup, failed-release wakeups, and partial-zero corruption were addressed.
+- Checks passed from `go/`: `gofmt -l .` (clean), `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `git diff --check`, `./run.sh -h`, `go run . -h`, and `go build -o /tmp/btr-go-peer-disk-buffer .`. Cross-builds also passed for Darwin/arm64 and Windows/amd64 (runtime storage support remains Linux-only).
+- `PLAN.md` and `../anacrolix-torrent` were not modified. User review was skipped per the explicit workflow instruction. Implementation, documentation, and notes are intended for the same commit.

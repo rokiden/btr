@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"math"
 	"sort"
 	"sync"
@@ -114,6 +115,9 @@ type demandScheduler struct {
 	// onSessionComplete, if set, is called after a live session target is removed for completion. It
 	// is called without scheduler.mu held so it may take the registry mutex.
 	onSessionComplete func(*torrentSession)
+	// onSessionFailure, if set, is called after a live session target is removed for a non-retryable
+	// storage retirement error. It is called without scheduler.mu held so it may take the registry mutex.
+	onSessionFailure func(*torrentSession, error)
 
 	// demandPieces is the number of pieces currently missing from at least one connected master
 	// across all targets. It is updated by reconcile and read by the metrics collector.
@@ -223,6 +227,14 @@ func (s *demandScheduler) demandPieceCount() int64 {
 func (s *demandScheduler) setOnSessionComplete(fn func(*torrentSession)) {
 	s.mu.Lock()
 	s.onSessionComplete = fn
+	s.mu.Unlock()
+}
+
+// setOnSessionFailure installs the callback used to tear down a session after a storage retirement
+// I/O error. It is called once during app wiring, before sessions are added.
+func (s *demandScheduler) setOnSessionFailure(fn func(*torrentSession, error)) {
+	s.mu.Lock()
+	s.onSessionFailure = fn
 	s.mu.Unlock()
 }
 
@@ -344,7 +356,12 @@ func allMastersComplete(snap AvailabilitySnapshot, numPieces int) bool {
 	return true
 }
 
-// reconcile applies one scheduling pass and invokes completion callbacks after releasing scheduler.mu.
+type sessionFailure struct {
+	session *torrentSession
+	err     error
+}
+
+// reconcile applies one scheduling pass and invokes teardown callbacks after releasing scheduler.mu.
 func (s *demandScheduler) reconcile() {
 	s.mu.Lock()
 	if s.closed {
@@ -352,18 +369,23 @@ func (s *demandScheduler) reconcile() {
 		s.mu.Unlock()
 		return
 	}
-	completed, completeFn := s.reconcileLocked()
+	completed, failures, completeFn, failureFn := s.reconcileLocked()
 	s.mu.Unlock()
 	if completeFn != nil {
 		for _, sess := range completed {
 			completeFn(sess)
 		}
 	}
+	if failureFn != nil {
+		for _, failure := range failures {
+			failureFn(failure.session, failure.err)
+		}
+	}
 }
 
 // reconcileLocked applies one scheduling pass. The caller holds scheduler.mu. It returns live sessions
-// removed for completion and the completion callback to run after unlocking.
-func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSession)) {
+// removed for completion or storage failure, and the callbacks to run after unlocking.
+func (s *demandScheduler) reconcileLocked() ([]*torrentSession, []sessionFailure, func(*torrentSession), func(*torrentSession, error)) {
 	targets := make([]*scheduledTarget, 0, len(s.targets))
 	for target := range s.targets {
 		targets = append(targets, target)
@@ -377,6 +399,7 @@ func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSes
 		numPieces int
 		known     bool
 		complete  bool
+		failed    bool
 	}
 	views := make([]targetView, len(targets))
 	for i, target := range targets {
@@ -407,6 +430,7 @@ func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSes
 	// when a second master or a HAVE_NONE is already queued. Remove completed targets under this lock and
 	// notify the registry after unlocking.
 	var completed []*torrentSession
+	var failures []sessionFailure
 	for i := range views {
 		v := &views[i]
 		if !v.known || v.target.session == nil || len(v.snap.Masters) == 0 || !allMastersComplete(v.snap, v.numPieces) {
@@ -439,6 +463,7 @@ func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSes
 		s.removeTargetLocked(v.target)
 	}
 	completeFn := s.onSessionComplete
+	failureFn := s.onSessionFailure
 
 	var demand int64
 	for i := range views {
@@ -475,13 +500,27 @@ func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSes
 		index  int
 	}
 	var syncs []completionSync
+	handleRetireError := func(v *targetView, t *scheduledTarget, index int, err error) {
+		if errors.Is(err, errPieceInUse) {
+			return // retryable pin case
+		}
+		// The buffer has already invalidated the piece before failing. Refresh the library's
+		// completion cache so it cannot keep serving it as complete, remove this target so it is not
+		// retried, and drop the affected registered session after unlocking if there is one.
+		syncs = append(syncs, completionSync{target: t, index: index})
+		v.failed = true
+		if t.session != nil {
+			failures = append(failures, sessionFailure{session: t.session, err: err})
+		}
+		s.removeTargetLocked(t)
+	}
 
 	// First pass: release delivered complete pieces and block writes for pieces whose demand has
 	// stopped. This frees capacity before the demand selection below. A piece is "all-have" only
 	// when at least one master is connected, so an empty master set is never completion.
 	for i := range views {
 		v := &views[i]
-		if !v.known || v.complete {
+		if !v.known || v.complete || v.failed {
 			continue
 		}
 		t := v.target
@@ -498,13 +537,15 @@ func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSes
 					continue
 				}
 				existed, err := t.storage.RetirePiece(p)
-				if err == nil {
-					t.blocked[p] = true
-					if existed {
-						syncs = append(syncs, completionSync{target: t, index: p})
-					} else if t.priorities[p] != torrent.PiecePriorityNone {
-						syncs = append(syncs, completionSync{target: t, index: p})
-					}
+				if err != nil {
+					handleRetireError(v, t, p, err)
+					break
+				}
+				t.blocked[p] = true
+				if existed {
+					syncs = append(syncs, completionSync{target: t, index: p})
+				} else if t.priorities[p] != torrent.PiecePriorityNone {
+					syncs = append(syncs, completionSync{target: t, index: p})
 				}
 			case allHave && st.Buffered && !st.Complete:
 				// A partial piece cannot be safely released and refetched with the library's
@@ -516,13 +557,18 @@ func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSes
 			case allHave && !st.Buffered && t.active[p] && !t.blocked[p]:
 				// A previously selected piece that never wrote still needs late chunks rejected.
 				existed, err := t.storage.RetirePiece(p)
-				if err == nil {
-					t.blocked[p] = true
-					if existed || t.priorities[p] != torrent.PiecePriorityNone {
-						syncs = append(syncs, completionSync{target: t, index: p})
-					}
+				if err != nil {
+					handleRetireError(v, t, p, err)
+					break
+				}
+				t.blocked[p] = true
+				if existed || t.priorities[p] != torrent.PiecePriorityNone {
+					syncs = append(syncs, completionSync{target: t, index: p})
 				}
 			}
+		}
+		if v.failed {
+			continue
 		}
 		if numMasters == 0 {
 			for p := 0; p < v.numPieces; p++ {
@@ -547,7 +593,7 @@ func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSes
 	}
 	for i := range views {
 		v := &views[i]
-		if !v.known || v.complete {
+		if !v.known || v.complete || v.failed {
 			continue
 		}
 		t := v.target
@@ -596,5 +642,5 @@ func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSes
 	for _, sync := range syncs {
 		sync.target.media.updatePieceCompletion(sync.index)
 	}
-	return completed, completeFn
+	return completed, failures, completeFn, failureFn
 }

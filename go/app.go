@@ -74,7 +74,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	// The handshake listener closes this socket too, so this closer tolerates an already-closed listener.
 	life.add("bittorrent listener", closeListener(listener))
 
-	buffer, err := newPieceBuffer(cfg.MaxBufferBytes)
+	buffer, err := newPieceBuffer(cfg.MaxBufferBytes, dataDir)
 	if err != nil {
 		return fail(fmt.Errorf("create piece buffer: %w", err))
 	}
@@ -187,8 +187,8 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	log.Printf("listening on %s; handshakes are accepted from any source only for registered hashes; TCP/uTP connectivity and public-source discovery are enabled; demand-driven piece downloads are gated by connected masters and the bounded buffer",
 		listener.Addr())
 	log.Printf("plaintext peer handshakes are inspected and replayed into anacrolix; known-hash MSE connections are delegated to it")
-	log.Printf("master peers (availability and uploads): %s; all other peers are swarm (no availability, no uploads); piece buffer: %d bytes; max torrents: %d",
-		cfg.masterAllowlistString(), buffer.Stats().CapacityBytes, cfg.MaxActiveTorrents)
+	log.Printf("master peers (availability and uploads): %s; all other peers are swarm (no availability, no uploads); ephemeral disk piece buffer: %d bytes at %s; max torrents: %d",
+		cfg.masterAllowlistString(), buffer.Stats().CapacityBytes, buffer.path, cfg.MaxActiveTorrents)
 	log.Printf("control api listening on %s (PUT /torrents/<hash>); each request supplies its lease",
 		apiListener.Addr())
 	log.Printf("global peer-data limits, shared by all peer connections: download %d bytes/sec (master and swarm peers), upload %d bytes/sec (piece data sent to masters); tracker and DHT traffic is not limited",

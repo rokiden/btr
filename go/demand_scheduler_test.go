@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -473,5 +474,83 @@ func TestSchedulerCloseClearsTargets(t *testing.T) {
 	}
 	if err := f.sched.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestSchedulerDropsRegisteredSessionOnRetirementIOError(t *testing.T) {
+	tt := newMemTorrent(t, 2)
+	f := newRegistryFixture(t, 8, 2)
+	s := f.register(t, tt.hash, nil)
+	if err := s.torrent.SetInfoBytes(tt.infoBytes); err != nil {
+		t.Fatalf("SetInfoBytes: %v", err)
+	}
+	<-s.torrent.GotInfo()
+
+	// Buffer piece 0 complete and refresh the library cache so the scheduler sees it as complete.
+	writePiece(t, s.storage.Impl(), tt, 0)
+	s.torrent.Piece(0).UpdateCompletion()
+	if got := s.torrent.Piece(0).State().Completion; !got.Ok || !got.Complete {
+		t.Fatalf("library completion before failure = %+v, want complete", got)
+	}
+
+	avail := newFakeAvailability()
+	sched := newUnstartedDemandScheduler(f.buffer, avail)
+	t.Cleanup(func() { _ = sched.Close() })
+	f.registry.setScheduler(sched)
+	// The one master already has piece 0 but lacks piece 1, so the session is not mutually complete.
+	avail.set(s.torrent, availabilityWith(2, []bool{true, false}))
+
+	f.buffer.mu.Lock()
+	f.buffer.writeAt = func([]byte, int64) (int, error) {
+		return 0, errors.New("injected retirement I/O failure")
+	}
+	f.buffer.mu.Unlock()
+	defer func() {
+		f.buffer.mu.Lock()
+		f.buffer.writeAt = nil
+		f.buffer.mu.Unlock()
+	}()
+
+	reconciled := make(chan struct{})
+	go func() {
+		sched.reconcile()
+		close(reconciled)
+	}()
+	select {
+	case <-reconciled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler reconcile deadlocked; session failure callback ran under scheduler lock")
+	}
+
+	if _, ok := f.registry.Lookup(tt.hash); ok {
+		t.Fatal("session remained registered after retirement I/O failure")
+	}
+	select {
+	case <-s.torrent.Closed():
+	default:
+		t.Fatal("torrent was not closed after retirement I/O failure")
+	}
+	if got := f.buffer.Stats().OpenTorrents; got != 0 {
+		t.Fatalf("open buffer handles after failure teardown = %d, want 0", got)
+	}
+	if got := s.torrent.Piece(0).State().Completion; got.Complete {
+		t.Fatalf("library completion cache still reports piece complete: %+v", got)
+	}
+	st := s.storage.pieceStatus(0)
+	if !st.Buffered || st.Complete || !st.Invalid {
+		t.Fatalf("piece status after failure teardown = %+v, want buffered, incomplete, invalid", st)
+	}
+	p := testPiece(s.storage, 0, testPieceLength)
+	if got := p.Completion(); got.Complete {
+		t.Fatalf("storage Completion after failure = %+v, want incomplete", got)
+	}
+	if _, err := p.ReadAt(make([]byte, 4), 0); !errors.Is(err, errPieceInvalid) {
+		t.Fatalf("ReadAt after failure teardown error = %v, want errPieceInvalid", err)
+	}
+	if _, err := p.NewReader(); err == nil {
+		t.Fatal("NewReader after failure teardown succeeded, want rejection")
+	}
+	if active, expired := f.registry.leaseMetrics(); active != 0 || expired != 0 {
+		t.Fatalf("lease metrics after failure teardown = active %d, expired %d; want 0, 0", active, expired)
 	}
 }

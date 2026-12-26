@@ -284,7 +284,7 @@ func TestMaxBufferBytesBlockBoundary(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "-max-buffer-bytes must be at least one piece block") {
 		t.Fatalf("Validate() with %d bytes = %v, want one-block error", below.MaxBufferBytes, err)
 	}
-	if _, berr := newPieceBuffer(below.MaxBufferBytes); berr == nil {
+	if _, berr := newPieceBuffer(below.MaxBufferBytes, t.TempDir()); berr == nil {
 		t.Fatalf("newPieceBuffer(%d) accepted a size Validate rejects", below.MaxBufferBytes)
 	}
 
@@ -293,8 +293,12 @@ func TestMaxBufferBytesBlockBoundary(t *testing.T) {
 	if err := exact.Validate(); err != nil {
 		t.Fatalf("Validate() with exactly one block = %v, want nil", err)
 	}
-	if _, err := newPieceBuffer(exact.MaxBufferBytes); err != nil {
+	b, err := newPieceBuffer(exact.MaxBufferBytes, t.TempDir())
+	if err != nil {
 		t.Fatalf("newPieceBuffer(%d) = %v, want nil", exact.MaxBufferBytes, err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }
 

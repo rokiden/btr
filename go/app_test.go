@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -62,6 +63,26 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
 		t.Fatalf("storage dirs under root = %d (err %v), want 1", len(entries), err)
 	}
+	dirInfo, err := os.Stat(a.dataDir)
+	if err != nil {
+		t.Fatalf("stat storage dir: %v", err)
+	}
+	if got, want := dirInfo.Mode().Perm(), os.FileMode(0o700); got != want {
+		t.Fatalf("storage dir mode = %o, want %o", got, want)
+	}
+	if got := filepath.Dir(a.buffer.path); got != a.dataDir {
+		t.Fatalf("piece buffer backing file dir = %s, want %s", got, a.dataDir)
+	}
+	fileInfo, err := os.Stat(a.buffer.path)
+	if err != nil {
+		t.Fatalf("stat piece buffer backing file: %v", err)
+	}
+	if got, want := fileInfo.Size(), cfg.MaxBufferBytes; got != want {
+		t.Fatalf("piece buffer backing file size = %d, want %d", got, want)
+	}
+	if got, want := fileInfo.Mode().Perm(), os.FileMode(0o600); got != want {
+		t.Fatalf("piece buffer backing file mode = %o, want %o", got, want)
+	}
 	waitForListener(t, cfg.BitTorrentListenAddr)
 
 	// A registered session must be dropped by Close, with its storage handle.
@@ -97,6 +118,12 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	}
 	if _, err := a.buffer.openTorrent(); err == nil {
 		t.Fatal("piece buffer accepted a handle after Close")
+	}
+	if _, err := os.Stat(a.buffer.path); !os.IsNotExist(err) {
+		t.Fatalf("piece buffer backing file stat after Close = %v, want not exist", err)
+	}
+	if !a.buffer.pathRemoved || !a.buffer.fileClosed {
+		t.Fatalf("piece buffer Close state pathRemoved=%t fileClosed=%t, want both true", a.buffer.pathRemoved, a.buffer.fileClosed)
 	}
 	requireEmptyDir(t, root)
 
