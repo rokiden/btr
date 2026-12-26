@@ -33,6 +33,8 @@ type app struct {
 	// availability holds each connected master's pieces. Its callbacks are installed in the client
 	// configuration. It closes before the client, which waits for connections that may be waiting on it.
 	availability *availabilityTracker
+	// scheduler owns demand-driven piece priorities, capacity backpressure, and delivered-piece release.
+	scheduler *demandScheduler
 
 	// The global peer-data limiters, shared by every peer connection. They hold no resources to release.
 	downloadLimiter *rate.Limiter
@@ -119,9 +121,13 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		return nil
 	})
 
-	// Registered after the client so it closes before the client: its sessions are dropped while the
-	// client is still open.
+	scheduler := newDemandScheduler(buffer, availability)
+	life.add("demand scheduler", scheduler.Close)
+
+	// Registered after the scheduler so it closes before the scheduler: its sessions are dropped while
+	// the client is still open.
 	registry := newTorrentRegistry(client, buffer, cfg.MaxActiveTorrents)
+	registry.setScheduler(scheduler)
 	life.add("torrent registry", registry.Close)
 
 	incoming, err = newKnownHashListener(listener, registry, slots, cfg.MasterAllowlist, cfg.HandshakeTimeout)
@@ -147,7 +153,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 
 	client.AddListener(incoming)
 
-	log.Printf("listening on %s; handshakes are accepted from any source only for registered hashes; TCP/uTP connectivity and public-source discovery are enabled; piece downloads remain disabled",
+	log.Printf("listening on %s; handshakes are accepted from any source only for registered hashes; TCP/uTP connectivity and public-source discovery are enabled; demand-driven piece downloads are gated by connected masters and the bounded buffer",
 		listener.Addr())
 	log.Printf("plaintext peer handshakes are inspected and replayed into anacrolix; known-hash MSE connections are delegated to it")
 	log.Printf("master peers (availability and uploads): %s; all other peers are swarm (no availability, no uploads); piece buffer: %d bytes; max torrents: %d",
@@ -170,6 +176,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		apiErr:          apiErr,
 		lifecycle:       life,
 		availability:    availability,
+		scheduler:       scheduler,
 		downloadLimiter: downloadLimiter,
 		uploadLimiter:   uploadLimiter,
 	}, nil

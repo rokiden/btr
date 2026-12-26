@@ -158,6 +158,11 @@ type availabilityTracker struct {
 	closeOnce sync.Once
 	// wg counts the run goroutine, the metadata watchers, and the goroutines that close disconnected masters.
 	wg sync.WaitGroup
+
+	// onChange, if set, is notified after a batch of state changes has been applied. It runs without
+	// locks held and must not block. The scheduler uses it to wake its reconciliation loop.
+	onChangeMu sync.RWMutex
+	onChange   func()
 }
 
 // torrentAvailability is the state of one torrent that has a connected master.
@@ -211,6 +216,23 @@ func newUnstartedAvailabilityTracker(budget, quota int) *availabilityTracker {
 	}
 	a.space = sync.NewCond(&a.qmu)
 	return a
+}
+
+// setOnChange installs a callback that runs after each applied batch. It runs without locks held and
+// must not block.
+func (a *availabilityTracker) setOnChange(f func()) {
+	a.onChangeMu.Lock()
+	a.onChange = f
+	a.onChangeMu.Unlock()
+}
+
+func (a *availabilityTracker) notifyChange() {
+	a.onChangeMu.RLock()
+	f := a.onChange
+	a.onChangeMu.RUnlock()
+	if f != nil {
+		f()
+	}
 }
 
 // install adds the tracker's callbacks to cfg. The ReadMessage callback already in cfg, such as the wire-debug
@@ -387,6 +409,7 @@ func (a *availabilityTracker) run() {
 		}
 		a.smu.Unlock()
 		a.release(batch)
+		a.notifyChange()
 		for _, peer := range disconnect {
 			a.wg.Add(1)
 			go a.closePeer(peer)

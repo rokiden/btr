@@ -53,7 +53,7 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
-	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "handshake listener", "torrent client", "master availability", "torrent registry", "control api listener", "control api"}; !reflect.DeepEqual(got, want) {
+	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "handshake listener", "torrent client", "master availability", "demand scheduler", "torrent registry", "control api listener", "control api"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("registered resources = %v, want acquisition order %v", got, want)
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {

@@ -23,6 +23,7 @@ const maxPieceBufferBlocks = math.MaxInt / pieceBlockSize
 var (
 	errBufferFull       = errors.New("piece buffer capacity exhausted")
 	errPieceInUse       = errors.New("piece has an active reader")
+	errPieceBlocked     = errors.New("piece writes are blocked")
 	errPieceNotBuffered = errors.New("piece has no buffer reservation")
 	errPieceComplete    = errors.New("piece is complete; call MarkNotComplete before writing")
 	errPieceRange       = errors.New("piece access outside piece bounds")
@@ -56,6 +57,11 @@ type pieceBuffer struct {
 	capacityBytes   int64
 	capacityFunc    func() (int64, bool)
 	torrentCapacity storage.TorrentCapacity
+
+	// obsMu guards onChange. State changes call it after releasing mu, so observers can take their
+	// own locks without a lock-order cycle with the buffer.
+	obsMu    sync.RWMutex
+	onChange func()
 }
 
 var _ storage.ClientImpl = (*pieceBuffer)(nil)
@@ -113,6 +119,24 @@ func newPieceBuffer(maxBytes int64) (*pieceBuffer, error) {
 	return b, nil
 }
 
+// setOnChange installs a notification callback for piece-state, reservation, and pin changes. The
+// callback is invoked without the buffer mutex held and must not block.
+func (b *pieceBuffer) setOnChange(f func()) {
+	b.obsMu.Lock()
+	b.onChange = f
+	b.obsMu.Unlock()
+}
+
+// notifyChanged invokes the installed observer without any buffer lock held.
+func (b *pieceBuffer) notifyChanged() {
+	b.obsMu.RLock()
+	f := b.onChange
+	b.obsMu.RUnlock()
+	if f != nil {
+		f()
+	}
+}
+
 // Stats returns a consistent snapshot of the pool.
 func (b *pieceBuffer) Stats() BufferStats {
 	b.mu.RLock()
@@ -163,10 +187,32 @@ func (b *pieceBuffer) Close() error {
 }
 
 // bufferTorrent is one open torrent handle. Its pieces are released by Close, or by ReleasePiece when
-// the caller owns the piece lifecycle.
+// the caller owns the piece lifecycle. A blocked piece rejects future writes (and first-write
+// admission) until unblocked; this lets the scheduler cancel in-flight late chunks without racing a
+// released slot.
 type bufferTorrent struct {
-	buf *pieceBuffer
-	id  uint64
+	buf     *pieceBuffer
+	id      uint64
+	blocked map[int]struct{} // guarded by buf.mu
+}
+
+// pieceBufferStatus is a point-in-time status of one piece index on a handle.
+type pieceBufferStatus struct {
+	Buffered bool
+	Complete bool
+	Pinned   bool
+}
+
+// pieceStatus reports whether index is buffered, complete, or pinned. It does not create the piece.
+func (t *bufferTorrent) pieceStatus(index int) pieceBufferStatus {
+	b := t.buf
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	piece, ok := b.pieces[pieceKey{torrent: t.id, index: index}]
+	if !ok {
+		return pieceBufferStatus{}
+	}
+	return pieceBufferStatus{Buffered: true, Complete: piece.complete, Pinned: piece.pins > 0}
 }
 
 // openTorrent creates a handle. It fails after Close.
@@ -203,17 +249,74 @@ func (t *bufferTorrent) piece(p metainfo.Piece) *bufferPiece {
 func (t *bufferTorrent) ReleasePiece(index int) error {
 	b := t.buf
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	k := pieceKey{torrent: t.id, index: index}
 	piece, ok := b.pieces[k]
-	if !ok {
-		return nil
-	}
-	if piece.pins > 0 {
+	if ok && piece.pins > 0 {
+		b.mu.Unlock()
 		return errPieceInUse
 	}
-	b.releaseLocked(k, piece)
+	if ok {
+		b.releaseLocked(k, piece)
+	}
+	b.mu.Unlock()
+	if ok {
+		b.notifyChanged()
+	}
 	return nil
+}
+
+// RetirePiece releases the piece if present and blocks future writes and admission for index until
+// UnblockPieceWrites is called. It returns whether a piece reservation existed. If a reader holds
+// the piece, nothing is released or blocked and errPieceInUse is returned so the caller can retry
+// when the reader closes.
+func (t *bufferTorrent) RetirePiece(index int) (existed bool, err error) {
+	b := t.buf
+	b.mu.Lock()
+	k := pieceKey{torrent: t.id, index: index}
+	piece, ok := b.pieces[k]
+	if ok && piece.pins > 0 {
+		b.mu.Unlock()
+		return true, errPieceInUse
+	}
+	if t.blocked == nil {
+		t.blocked = make(map[int]struct{})
+	}
+	t.blocked[index] = struct{}{}
+	if ok {
+		b.releaseLocked(k, piece)
+		existed = true
+	}
+	b.mu.Unlock()
+	if existed {
+		b.notifyChanged()
+	}
+	return existed, nil
+}
+
+// BlockPieceWrites rejects future writes and first-write admission for index while keeping any
+// existing reservation and data intact. It is idempotent.
+func (t *bufferTorrent) BlockPieceWrites(index int) {
+	b := t.buf
+	b.mu.Lock()
+	if t.blocked == nil {
+		t.blocked = make(map[int]struct{})
+	}
+	t.blocked[index] = struct{}{}
+	b.mu.Unlock()
+}
+
+// UnblockPieceWrites removes the write block from BlockPieceWrites or RetirePiece.
+func (t *bufferTorrent) UnblockPieceWrites(index int) {
+	b := t.buf
+	b.mu.Lock()
+	delete(t.blocked, index)
+	b.mu.Unlock()
+}
+
+// pieceWritesBlocked reports whether writes are blocked for index. The caller holds b.mu.
+func (t *bufferTorrent) pieceWritesBlockedLocked(index int) bool {
+	_, ok := t.blocked[index]
+	return ok
 }
 
 // Close stops new admissions and pins on this handle and releases its unpinned pieces. Pinned pieces
@@ -221,15 +324,21 @@ func (t *bufferTorrent) ReleasePiece(index int) error {
 func (t *bufferTorrent) Close() error {
 	b := t.buf
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if _, open := b.torrents[t.id]; !open {
+		b.mu.Unlock()
 		return nil
 	}
 	delete(b.torrents, t.id)
+	released := 0
 	for k, piece := range b.pieces {
 		if k.torrent == t.id && piece.pins == 0 {
 			b.releaseLocked(k, piece)
+			released++
 		}
+	}
+	b.mu.Unlock()
+	if released > 0 {
+		b.notifyChanged()
 	}
 	return nil
 }
@@ -274,24 +383,37 @@ func (p *bufferPiece) WriteAt(data []byte, off int64) (int, error) {
 	}
 	b := p.t.buf
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if _, open := b.torrents[p.t.id]; !open {
+		b.mu.Unlock()
 		return 0, errTorrentClosed
 	}
+	if p.t.pieceWritesBlockedLocked(p.index) {
+		b.mu.Unlock()
+		return 0, errPieceBlocked
+	}
 	piece, ok := b.pieces[p.key()]
+	admitted := false
 	if !ok {
 		var err error
 		if piece, err = b.admitLocked(p.key(), p.length); err != nil {
+			b.mu.Unlock()
 			return 0, err
 		}
+		admitted = true
 	}
 	if piece.pins > 0 {
+		b.mu.Unlock()
 		return 0, errPieceInUse
 	}
 	if piece.complete {
+		b.mu.Unlock()
 		return 0, errPieceComplete
 	}
 	b.transferLocked(piece, data, off, true)
+	b.mu.Unlock()
+	if admitted {
+		b.notifyChanged()
+	}
 	return len(data), nil
 }
 
@@ -299,12 +421,14 @@ func (p *bufferPiece) WriteAt(data []byte, off int64) (int, error) {
 func (p *bufferPiece) MarkComplete() error {
 	b := p.t.buf
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	piece, ok := b.pieces[p.key()]
 	if !ok {
+		b.mu.Unlock()
 		return errPieceNotBuffered
 	}
 	piece.complete = true
+	b.mu.Unlock()
+	b.notifyChanged()
 	return nil
 }
 
@@ -313,9 +437,13 @@ func (p *bufferPiece) MarkComplete() error {
 func (p *bufferPiece) MarkNotComplete() error {
 	b := p.t.buf
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if piece, ok := b.pieces[p.key()]; ok {
+	piece, ok := b.pieces[p.key()]
+	if ok {
 		piece.complete = false
+	}
+	b.mu.Unlock()
+	if ok {
+		b.notifyChanged()
 	}
 	return nil
 }
@@ -371,14 +499,19 @@ func (r *pieceReader) ReadAt(data []byte, off int64) (int, error) {
 func (r *pieceReader) Close() error {
 	b := r.buf
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if r.closed {
+		b.mu.Unlock()
 		return nil
 	}
 	r.closed = true
 	r.piece.pins--
-	if _, open := b.torrents[r.key.torrent]; !open && r.piece.pins == 0 {
+	unpinned := r.piece.pins == 0
+	if _, open := b.torrents[r.key.torrent]; !open && unpinned {
 		b.releaseLocked(r.key, r.piece)
+	}
+	b.mu.Unlock()
+	if unpinned {
+		b.notifyChanged()
 	}
 	return nil
 }

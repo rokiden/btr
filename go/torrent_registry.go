@@ -42,7 +42,10 @@ type torrentRegistry struct {
 	sessions map[metainfo.Hash]*torrentSession
 	// expiry is the armed timer for the earliest deadline, or nil when no session has a deadline.
 	expiry leaseTimer
-	closed bool
+	// scheduler gates downloads from master demand and buffer capacity. Tests that exercise only the
+	// registry may leave it nil; the app always installs one before registering sessions.
+	scheduler *demandScheduler
+	closed    bool
 }
 
 // registration is the session state that one successful Register call produced. It is captured under
@@ -63,6 +66,20 @@ type torrentSession struct {
 	storage      *bufferTorrent
 	trackers     [][]string
 	leaseExpires time.Time
+}
+
+// setScheduler attaches a demand scheduler to the registry and its existing sessions. It is called
+// once at app startup before the API serves requests.
+func (r *torrentRegistry) setScheduler(scheduler *demandScheduler) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.scheduler = scheduler
+	if scheduler == nil {
+		return
+	}
+	for _, s := range r.sessions {
+		scheduler.addSession(s)
+	}
 }
 
 // newTorrentRegistry returns a registry that holds at most maxTorrents sessions, on the system clock.
@@ -101,6 +118,7 @@ func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string, 
 	if r.closed {
 		return nil, registration{}, errRegistryClosed
 	}
+	scheduler := r.scheduler
 	now := r.syncLocked()
 	if existing, ok := r.sessions[infoHash]; ok {
 		existing.torrent.ModifyTrackers(trackers)
@@ -130,9 +148,15 @@ func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string, 
 		return nil, registration{}, fmt.Errorf("torrent %x already exists outside the registry", infoHash)
 	}
 	// The default write-error handler disables data download. Writes can fail because the buffer is
-	// full, which is recoverable, so the handler only logs. Scheduling and recovery belong to Step 11.
+	// full or because the scheduler paused/cancelled a piece, which are recoverable. The handler only
+	// logs and wakes the scheduler; it never calls library methods.
 	t.SetOnWriteChunkError(func(err error) {
-		log.Printf("torrent %x: storage write error (download policy unchanged): %v", infoHash, err)
+		if !errors.Is(err, errPieceBlocked) {
+			log.Printf("torrent %x: storage write error (download policy unchanged): %v", infoHash, err)
+		}
+		if scheduler != nil {
+			scheduler.wake()
+		}
 	})
 	t.ModifyTrackers(trackers)
 
@@ -145,6 +169,9 @@ func (r *torrentRegistry) Register(infoHash metainfo.Hash, trackers [][]string, 
 		leaseExpires: now.Add(lease),
 	}
 	r.sessions[infoHash] = s
+	if scheduler != nil {
+		scheduler.addSession(s)
+	}
 	r.armLocked(now)
 	go r.watchMetadata(s)
 	log.Printf("torrent session registered: hash=%x active=%d/%d lease=%s", infoHash, len(r.sessions), r.maxTorrents, lease)
@@ -292,6 +319,9 @@ func (s *torrentSession) registrationLocked(created bool, lease time.Duration) r
 // holds the registry mutex and re-arms the expiry timer.
 func (r *torrentRegistry) removeLocked(s *torrentSession) {
 	delete(r.sessions, s.infoHash)
+	if r.scheduler != nil {
+		r.scheduler.removeSession(s)
+	}
 	s.torrent.Drop()
 	s.storage.Close()
 }

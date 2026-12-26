@@ -138,13 +138,15 @@ func TestGlobalDownloadLimitIsSharedByMasterAndSwarmPeers(t *testing.T) {
 		t.Fatalf("relay SetInfoBytes: %v", err)
 	}
 	<-s.torrent.GotInfo()
-	// Download is off by default for registered sessions; this test enables it as Step 11 will.
-	s.torrent.AllowDataDownload()
-	s.torrent.DownloadAll()
 
 	masterSrc, masterRecv, _ := newSwarmSource(t, tt, testMasterIP)
 	swarmSrc, swarmRecv, _ := newSwarmSource(t, tt, testPublicIP)
 	relay := relayTCPAddr(t, cfg.BitTorrentListenAddr)
+
+	// A connected master that announces no pieces keeps every piece in demand, so the relay
+	// downloads from both the master seeder and the swarm seeder.
+	requester := dialRawPeer(t, relay, testMasterIP, tt.hash, false)
+	requester.awaitHandshake()
 
 	start := time.Now()
 	masterSrc.AddPeers([]torrent.PeerInfo{{Addr: relay, Trusted: true}})

@@ -126,7 +126,8 @@ func parseCIDRs(value string) ([]*net.IPNet, error) {
 
 // newClientConfig returns the torrent client configuration. Peers are classified by masters (see
 // peer_class.go): masters may receive availability and piece uploads, and every other peer is swarm
-// and receives neither. Piece downloads stay disabled per torrent until Step 11.
+// and receives neither. Per-torrent piece downloads are enabled by the demand scheduler after
+// metadata; piece priorities are gated by connected-master demand and buffer capacity.
 //
 // TCP, uTP, trackers, DHT, and PEX are enabled so registered sessions can discover public sources
 // and obtain metadata. The library's built-in TCP listener stays disabled because incoming TCP
@@ -154,8 +155,9 @@ func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebu
 	cfg.ListenPort = 0
 	cfg.PeerClassRules = peerClassRules(masters)
 	cfg.PeerClassPolicies = peerClassPolicies()
-	// The relay never downloads (Step 11), so the fork's upload-ratio limit would stop uploads to each
-	// master after about 100 KiB. Seeding lifts that limit; the class policy still gates every peer.
+	// The relay downloads only for connected masters, but the fork's upload-ratio limit would still
+	// stop uploads to a master after about 100 KiB. Seeding lifts that limit; the class policy still
+	// gates every peer.
 	cfg.Seed = true
 	cfg.Debug = clientDebug
 	cfg.Callbacks.CompletedHandshake = func(pc *torrent.PeerConn, infoHash torrent.InfoHash) {
