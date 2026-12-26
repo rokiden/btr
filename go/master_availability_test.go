@@ -1160,3 +1160,56 @@ func TestLateOverflowForClosedMasterClearsDropping(t *testing.T) {
 		t.Fatalf("later claim revived a closed master: %+v", snap.Masters)
 	}
 }
+
+// TestBarrierAndSyncedSnapshotReturnOnClose proves a queued barrier and synchronized snapshot wait for
+// their FIFO position while the tracker runs and return false promptly when the tracker closes instead
+// of hanging.
+func TestBarrierAndSyncedSnapshotReturnOnClose(t *testing.T) {
+	a := newUnstartedAvailabilityTracker(claimQueueBytes, peerClaimQuotaBytes)
+	tor := newFakeTorrent()
+	barrierResult := make(chan bool, 1)
+	snapshotResult := make(chan bool, 1)
+	go func() { barrierResult <- a.Barrier() }()
+	go func() {
+		_, ok := a.SyncedSnapshot(tor)
+		snapshotResult <- ok
+	}()
+	waitFor(t, "queued barrier and snapshot events", func() bool {
+		a.qmu.Lock()
+		defer a.qmu.Unlock()
+		var haveBarrier, haveSnapshot bool
+		for _, ev := range a.queue {
+			switch ev.kind {
+			case eventBarrier:
+				haveBarrier = true
+			case eventSnapshot:
+				haveSnapshot = true
+			}
+		}
+		return haveBarrier && haveSnapshot
+	})
+
+	a.Close()
+	select {
+	case ok := <-barrierResult:
+		if ok {
+			t.Fatal("Barrier reported success after the tracker closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Barrier hung after the tracker closed")
+	}
+	select {
+	case ok := <-snapshotResult:
+		if ok {
+			t.Fatal("SyncedSnapshot reported success after the tracker closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SyncedSnapshot hung after the tracker closed")
+	}
+	if a.Barrier() {
+		t.Fatal("Barrier reported success on an already closed tracker")
+	}
+	if _, ok := a.SyncedSnapshot(tor); ok {
+		t.Fatal("SyncedSnapshot reported success on an already closed tracker")
+	}
+}

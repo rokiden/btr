@@ -25,11 +25,23 @@ import (
 // A piece whose demand is cancelled has further writes blocked, so late chunks from in-flight
 // requests cannot re-admit a released slot. Blocking is undone if demand returns.
 //
+// A registered session is complete once metadata is known and at least one master is connected and
+// every currently connected master reports every piece. A completion decision is taken from a
+// synchronized availability snapshot at a FIFO position in the tracker queue, so a master add or claim
+// already queued before the check is applied and cannot be missed by a stale view. The scheduler stops
+// tracking that session and invokes its completion callback after releasing the scheduler mutex, so the
+// registry can drop the whole session (connections, storage, tracker stopped) without a lock-order
+// cycle. Zero connected masters is never completion. A stale callback is harmless because the registry
+// checks that the session is still the current session for its hash before dropping it.
+//
 // Callbacks never call the scheduler's library methods. The availability tracker, piece buffer,
 // piece-state subscriptions, and the torrent write-error handler only signal wake. Reconciliation
 // runs on the scheduler goroutine and takes the scheduler mutex, then calls buffer and library
-// methods. Registry methods only take the scheduler mutex to add or remove a target, and never hold
-// a library lock while waiting for it.
+// methods. Registry methods take the registry mutex then the scheduler mutex to add or remove a
+// target; the scheduler calls the registry completion callback only with its own mutex released. The
+// completion recheck waits for the tracker's FIFO snapshot event while the scheduler mutex is held;
+// the tracker run goroutine takes only tracker locks and never calls the scheduler, registry, or
+// client, so that wait forms no lock cycle.
 
 const schedulerWakeChannelSize = 1
 
@@ -52,6 +64,12 @@ type pieceStateSubscriber interface {
 // availabilitySource supplies the current connected-master view for a torrent.
 type availabilitySource interface {
 	Snapshot(t *torrent.Torrent) AvailabilitySnapshot
+}
+
+// synchronizedAvailabilitySource optionally supplies a snapshot serialized with the tracker queue. The
+// real availabilityTracker implements it. Test fakes without a queue fall back to Snapshot.
+type synchronizedAvailabilitySource interface {
+	SyncedSnapshot(t *torrent.Torrent) (AvailabilitySnapshot, bool)
 }
 
 // liveDemandMedia adapts a registered torrent session to demandMedia.
@@ -93,6 +111,10 @@ type demandScheduler struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
+	// onSessionComplete, if set, is called after a live session target is removed for completion. It
+	// is called without scheduler.mu held so it may take the registry mutex.
+	onSessionComplete func(*torrentSession)
+
 	// demandPieces is the number of pieces currently missing from at least one connected master
 	// across all targets. It is updated by reconcile and read by the metrics collector.
 	demandPieces atomic.Int64
@@ -104,6 +126,7 @@ type scheduledTarget struct {
 	id      uint64
 	media   demandMedia
 	storage *bufferTorrent
+	session *torrentSession // nil for direct test targets
 
 	priorities []torrent.PiecePriority // last priority applied by the scheduler
 	active     []bool                  // pieces selected for fetching at least once
@@ -195,6 +218,14 @@ func (s *demandScheduler) demandPieceCount() int64 {
 	return s.demandPieces.Load()
 }
 
+// setOnSessionComplete installs the callback used to drop a completed session. It is called once
+// during app wiring, before sessions are added.
+func (s *demandScheduler) setOnSessionComplete(fn func(*torrentSession)) {
+	s.mu.Lock()
+	s.onSessionComplete = fn
+	s.mu.Unlock()
+}
+
 // addSession adds a newly registered session to the scheduler.
 func (s *demandScheduler) addSession(sess *torrentSession) {
 	s.mu.Lock()
@@ -203,6 +234,7 @@ func (s *demandScheduler) addSession(sess *torrentSession) {
 		return
 	}
 	target := s.addTargetLocked(liveDemandMedia{session: sess}, sess.storage)
+	target.session = sess
 	s.sessionByRef[sess] = target
 }
 
@@ -215,7 +247,6 @@ func (s *demandScheduler) removeSession(sess *torrentSession) {
 	if !ok {
 		return
 	}
-	delete(s.sessionByRef, sess)
 	s.removeTargetLocked(target)
 }
 
@@ -252,6 +283,9 @@ func (s *demandScheduler) removeTargetLocked(target *scheduledTarget) {
 		return
 	}
 	delete(s.targets, target)
+	if target.session != nil && s.sessionByRef[target.session] == target {
+		delete(s.sessionByRef, target.session)
+	}
 	target.stopOnce.Do(func() { close(target.stop) })
 	s.wake()
 }
@@ -295,15 +329,41 @@ func pieceCharge(length int64) int64 {
 	return blocks * pieceBlockSize
 }
 
-// reconcile applies one scheduling pass. It takes at most one availability snapshot per target.
+// allMastersComplete reports whether snap has at least one connected master and every connected master
+// holds every one of numPieces pieces.
+func allMastersComplete(snap AvailabilitySnapshot, numPieces int) bool {
+	if !snap.MetadataKnown || snap.NumPieces != numPieces || len(snap.Masters) == 0 || len(snap.PieceMasters) != numPieces {
+		return false
+	}
+	masters := len(snap.Masters)
+	for p := 0; p < numPieces; p++ {
+		if snap.PieceMasters[p] != masters {
+			return false
+		}
+	}
+	return true
+}
+
+// reconcile applies one scheduling pass and invokes completion callbacks after releasing scheduler.mu.
 func (s *demandScheduler) reconcile() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
 		s.demandPieces.Store(0)
+		s.mu.Unlock()
 		return
 	}
+	completed, completeFn := s.reconcileLocked()
+	s.mu.Unlock()
+	if completeFn != nil {
+		for _, sess := range completed {
+			completeFn(sess)
+		}
+	}
+}
 
+// reconcileLocked applies one scheduling pass. The caller holds scheduler.mu. It returns live sessions
+// removed for completion and the completion callback to run after unlocking.
+func (s *demandScheduler) reconcileLocked() ([]*torrentSession, func(*torrentSession)) {
 	targets := make([]*scheduledTarget, 0, len(s.targets))
 	for target := range s.targets {
 		targets = append(targets, target)
@@ -316,6 +376,7 @@ func (s *demandScheduler) reconcile() {
 		info      *metainfo.Info
 		numPieces int
 		known     bool
+		complete  bool
 	}
 	views := make([]targetView, len(targets))
 	for i, target := range targets {
@@ -339,10 +400,50 @@ func (s *demandScheduler) reconcile() {
 		}
 	}
 
+	// Detect live-session completion before demand selection. A connected master set is complete only
+	// when it is non-empty and every connected master reports every piece; an empty set is not
+	// completion. A candidate is revalidated against a synchronized snapshot so every tracker event
+	// queued before the check is applied first; this prevents a stale snapshot from dropping a session
+	// when a second master or a HAVE_NONE is already queued. Remove completed targets under this lock and
+	// notify the registry after unlocking.
+	var completed []*torrentSession
+	for i := range views {
+		v := &views[i]
+		if !v.known || v.target.session == nil || len(v.snap.Masters) == 0 || !allMastersComplete(v.snap, v.numPieces) {
+			continue
+		}
+		var snap AvailabilitySnapshot
+		var ok bool
+		if synced, supportsSync := s.availability.(synchronizedAvailabilitySource); supportsSync {
+			snap, ok = synced.SyncedSnapshot(v.target.media.availabilityKey())
+		} else {
+			snap, ok = s.availability.Snapshot(v.target.media.availabilityKey()), true
+		}
+		if !ok {
+			// The tracker closed before the synchronized snapshot was taken. Do not complete from a view
+			// that could no longer be refreshed.
+			v.snap = AvailabilitySnapshot{}
+			v.known = false
+			continue
+		}
+		v.snap = snap
+		if !v.snap.MetadataKnown || v.snap.NumPieces != v.numPieces || len(v.snap.PieceMasters) != v.numPieces {
+			v.known = false
+			continue
+		}
+		if !allMastersComplete(v.snap, v.numPieces) {
+			continue
+		}
+		v.complete = true
+		completed = append(completed, v.target.session)
+		s.removeTargetLocked(v.target)
+	}
+	completeFn := s.onSessionComplete
+
 	var demand int64
 	for i := range views {
 		v := &views[i]
-		if !v.known {
+		if !v.known || v.complete {
 			continue
 		}
 		numMasters := len(v.snap.Masters)
@@ -362,7 +463,7 @@ func (s *demandScheduler) reconcile() {
 	// request; every desired priority is applied below. Enabling before setting priorities avoids the
 	// library's request-order invariant while downloads are disallowed.
 	for i := range views {
-		if !views[i].known || views[i].target.allowEnabled {
+		if !views[i].known || views[i].complete || views[i].target.allowEnabled {
 			continue
 		}
 		views[i].target.media.allowDataDownload()
@@ -380,7 +481,7 @@ func (s *demandScheduler) reconcile() {
 	// when at least one master is connected, so an empty master set is never completion.
 	for i := range views {
 		v := &views[i]
-		if !v.known {
+		if !v.known || v.complete {
 			continue
 		}
 		t := v.target
@@ -446,7 +547,7 @@ func (s *demandScheduler) reconcile() {
 	}
 	for i := range views {
 		v := &views[i]
-		if !v.known {
+		if !v.known || v.complete {
 			continue
 		}
 		t := v.target
@@ -495,4 +596,5 @@ func (s *demandScheduler) reconcile() {
 	for _, sync := range syncs {
 		sync.target.media.updatePieceCompletion(sync.index)
 	}
+	return completed, completeFn
 }

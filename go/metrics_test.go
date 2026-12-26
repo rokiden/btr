@@ -554,50 +554,26 @@ func TestMetricsRelayUpdatesAndCleanupBaseline(t *testing.T) {
 		}
 	}
 
-	// Once the master has every piece, no master demand remains.
-	master.send(haveAllMsg())
-	waitForMetricValue(t, metricsAddr, "btr_master_piece_demand_pieces", nil, func(v float64) bool { return v == 0 })
-
 	beforeDrop := parseMetricLines(scrapeMetrics(t, metricsAddr))
 	masterRecv := beforeDrop[metricSampleName("btr_peer_traffic_bytes_total",
 		map[string]string{"class": "master", "direction": "received"})]
 	swarmSent := beforeDrop[metricSampleName("btr_peer_traffic_bytes_total",
 		map[string]string{"class": "swarm", "direction": "sent"})]
 
-	// Send more bytes after the last scrape, confirm the relay processed them without scraping again,
-	// then close the connection so only the asynchronous close sample can account for them.
+	// Send more bytes after the last scrape. The master reports no pieces and then all pieces; with
+	// one connected master, all pieces is completion and drops the whole session, closing connections
+	// so only the asynchronous close sample can account for those bytes.
 	haveNone := haveNoneMsg()
 	haveAll := haveAllMsg()
 	extraMasterBytes := len(haveNone.MustMarshalBinary()) + len(haveAll.MustMarshalBinary())
 	master.send(haveNone)
-	waitFor(t, "master HaveNone applied", func() bool {
-		snap := a.availability.Snapshot(s.torrent)
-		if !snap.MetadataKnown || len(snap.Masters) != 1 || len(snap.PieceMasters) != tt.numPieces() {
-			return false
-		}
-		for _, n := range snap.PieceMasters {
-			if n != 0 {
-				return false
-			}
-		}
-		return true
-	})
 	master.send(haveAll)
-	waitFor(t, "master HaveAll applied", func() bool {
-		snap := a.availability.Snapshot(s.torrent)
-		if !snap.MetadataKnown || len(snap.Masters) != 1 || len(snap.PieceMasters) != tt.numPieces() {
-			return false
-		}
-		for _, n := range snap.PieceMasters {
-			if n != 1 {
-				return false
-			}
-		}
-		return true
+	waitFor(t, "master completion to drop the session", func() bool {
+		_, ok := a.registry.Lookup(tt.hash)
+		return !ok
 	})
-
-	if !a.registry.Drop(tt.hash) {
-		t.Fatal("Drop reported no session")
+	if a.registry.Drop(tt.hash) {
+		t.Fatal("Drop reported a session after completion drop")
 	}
 	waitFor(t, "traffic sampler to process closed connections", func() bool {
 		a.traffic.mu.Lock()

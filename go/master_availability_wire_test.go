@@ -22,8 +22,11 @@ type availabilityRelay struct {
 	tracker   *availabilityTracker
 	torrent   *torrent.Torrent
 	infoBytes []byte
-	sent      atomic.Int64
-	received  atomic.Int64
+	// metadataSet records that the test gave the session metadata. settle then waits for the tracker's
+	// watcher to apply its metadata notification, which runs asynchronously on the first master add.
+	metadataSet bool
+	sent        atomic.Int64
+	received    atomic.Int64
 }
 
 func newAvailabilityRelay(t *testing.T) *availabilityRelay {
@@ -75,6 +78,7 @@ func (r *availabilityRelay) setMetadata() {
 		r.t.Fatalf("SetInfoBytes: %v", err)
 	}
 	<-r.torrent.GotInfo()
+	r.metadataSet = true
 }
 
 // send writes msgs to p from the test goroutine.
@@ -91,6 +95,9 @@ func (r *availabilityRelay) settle() {
 	want := r.sent.Load()
 	waitFor(r.t, "relay to receive every sent message", func() bool { return r.received.Load() >= want })
 	flushAvailability(r.t, r.tracker)
+	if r.metadataSet {
+		waitFor(r.t, "tracker to apply the metadata notification", func() bool { return r.snapshot().MetadataKnown })
+	}
 }
 
 func (r *availabilityRelay) snapshot() AvailabilitySnapshot {
@@ -361,13 +368,14 @@ func TestStartAppWiresAvailabilityTracker(t *testing.T) {
 	}
 	master := dialRawPeer(t, relay, testMasterIP, tt.hash, true)
 	master.awaitHandshake()
-	master.send(haveAllMsg())
+	// Claim only some pieces; claiming all of them would complete and drop the session.
+	master.send(haveMsg(0))
 	master.send(haveMsg(2))
 	// The app has no message counter, so the test waits for the state. The final state is unique, so a
 	// stale intermediate state cannot satisfy the check.
 	waitFor(t, "app tracker to record the master's claims", func() bool {
 		snap := a.availability.Snapshot(s.torrent)
-		return len(snap.Masters) == 1 && snap.MetadataKnown && reflect.DeepEqual(snap.PieceMasters, []int{1, 1, 1, 1})
+		return len(snap.Masters) == 1 && snap.MetadataKnown && reflect.DeepEqual(snap.PieceMasters, []int{1, 0, 1, 0})
 	})
 
 	closed = true

@@ -30,8 +30,9 @@ var (
 // takes mu at or after it finds the session gone. A single timer, armed for the earliest deadline,
 // tears down sessions that no call touches. The registry starts no goroutine of its own.
 //
-// Lock order: the registry mutex is taken before the torrent client's lock. Callbacks never take the
-// registry mutex while holding the client's lock.
+// Lock order: the registry mutex is taken before the scheduler mutex and the torrent client's lock.
+// Scheduler completion callbacks call back into the registry only after releasing the scheduler mutex.
+// Callbacks never take the registry mutex while holding the client's lock.
 type torrentRegistry struct {
 	mu          sync.Mutex
 	client      *torrent.Client
@@ -79,6 +80,7 @@ func (r *torrentRegistry) setScheduler(scheduler *demandScheduler) {
 	if scheduler == nil {
 		return
 	}
+	scheduler.setOnSessionComplete(func(s *torrentSession) { r.dropCompletedSession(s) })
 	for _, s := range r.sessions {
 		scheduler.addSession(s)
 	}
@@ -227,6 +229,26 @@ func (r *torrentRegistry) Drop(infoHash metainfo.Hash) bool {
 	return true
 }
 
+// dropCompletedSession drops s after the scheduler observed that every connected master has every
+// piece. It verifies that s is still the registered session for its hash, so a stale completion
+// callback cannot remove an expiry replacement or a later PUT's new session. A completion drop is not
+// a lease expiry, so expiredLeases is not incremented. It reports whether s was dropped.
+func (r *torrentRegistry) dropCompletedSession(s *torrentSession) bool {
+	if s == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.syncLocked()
+	if r.closed || r.sessions[s.infoHash] != s {
+		return false
+	}
+	log.Printf("torrent session complete: hash=%x; dropping session", s.infoHash)
+	r.removeLocked(s)
+	r.armLocked(now)
+	return true
+}
+
 // Close drops every session, stops the expiry timer, and rejects later registrations. It is idempotent.
 // A timer callback that is already running finds the registry closed and does nothing.
 func (r *torrentRegistry) Close() error {
@@ -324,7 +346,7 @@ func (s *torrentSession) registrationLocked(created bool, lease time.Duration) r
 }
 
 // removeLocked unlinks s and tears it down. torrent.Drop closes the torrent's peer connections, stops
-// further piece requests, and, when trackers are enabled, sends the tracker a stopped announce. It
+// further piece requests, and, when trackers are enabled, asks the tracker to send a stopped announce. It
 // also closes the storage handle, which returns the session's unpinned pieces to the pool. Pinned
 // pieces stay until their last reader closes. The storage close is repeated here because a torrent
 // that never received metadata may not have opened its storage. Both calls are idempotent. The caller

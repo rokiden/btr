@@ -159,6 +159,11 @@ func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebu
 	// stop uploads to a master after about 100 KiB. Seeding lifts that limit; the class policy still
 	// gates every peer.
 	cfg.Seed = true
+	// Keep peer connections until the relay's own completion teardown. This is a client-wide setting
+	// for all peer classes, not master-only; it preserves the final master report so the scheduler
+	// can observe that every master has every piece before dropping the session, especially for the
+	// last master's final HAVE.
+	cfg.DropMutuallyCompletePeers = false
 	cfg.Debug = clientDebug
 	cfg.Callbacks.CompletedHandshake = func(pc *torrent.PeerConn, infoHash torrent.InfoHash) {
 		log.Printf("BitTorrent handshake complete: remote=%s hash=%x peer_id=%x reserved=%x network=%s",

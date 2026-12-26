@@ -37,7 +37,9 @@ import (
 // One goroutine applies the queue in order to the state, so the order of callbacks for a connection is the
 // order of its state changes. A connection's ReadMessage callbacks run on its read loop, so a claim that waits
 // also holds back that connection's later reads. The state lock smu is never held across a library call, so
-// Snapshot never waits on the library and may be called from anywhere outside a callback.
+// Snapshot never waits on the library and may be called from anywhere outside a callback. Barrier waits for
+// the queue's FIFO point and SyncedSnapshot captures a snapshot at that point, so a caller that must include
+// every already-queued event can do so without a library lock; Close wakes both.
 //
 // Claim rules, as the library applies them (peerconn.go peerSentHave, peerSentBitfield; internal/peer-wire
 // state.go). BITFIELD, HAVE_ALL, and HAVE_NONE replace what the peer claimed. A HAVE for a piece the peer
@@ -117,6 +119,9 @@ const (
 	eventTorrentClosed
 	// eventBarrier is closed when it is reached, after every earlier event has been applied.
 	eventBarrier
+	// eventSnapshot sends a snapshot of its torrent when it is reached, after every earlier event has been
+	// applied and before any later event is applied.
+	eventSnapshot
 )
 
 // availabilityEvent is one queued callback result. It holds copies only. Its size is the basis of claimOverhead.
@@ -128,6 +133,7 @@ type availabilityEvent struct {
 	torrent   *torrent.Torrent
 	numPieces int
 	barrier   chan struct{}
+	snapshot  chan AvailabilitySnapshot
 }
 
 // availabilityTracker is the app's master availability state. Create it with newAvailabilityTracker, install
@@ -307,7 +313,8 @@ func packBitfield(bf []bool) []byte {
 }
 
 // push queues a non-claim event. These events are not charged against the budget. Each connection has one add
-// and one close, and the close frees its state, so they cannot grow without bound.
+// and one close, and the close frees its state, so they cannot grow without bound. Barriers and synchronized
+// snapshots are added only by callers that wait for them.
 func (a *availabilityTracker) push(ev availabilityEvent) {
 	a.qmu.Lock()
 	defer a.qmu.Unlock()
@@ -453,6 +460,8 @@ func (a *availabilityTracker) apply(ev availabilityEvent, disconnect *[]availabi
 		a.dropTorrent(ev.torrent)
 	case eventBarrier:
 		close(ev.barrier)
+	case eventSnapshot:
+		ev.snapshot <- a.snapshotLocked(ev.torrent)
 	}
 }
 
@@ -721,10 +730,16 @@ type MasterSnapshot struct {
 
 // Snapshot returns a copy of t's master availability. A torrent with no tracker entry gives an empty snapshot. A
 // tracked torrent may have metadata and no connected masters after its last master disconnects. Snapshot does not
-// block callbacks.
+// block callbacks and does not wait for queued events, so it may omit a callback's event that is still queued. A
+// decision that must include every event queued before it, such as session completion, uses SyncedSnapshot.
 func (a *availabilityTracker) Snapshot(t *torrent.Torrent) AvailabilitySnapshot {
 	a.smu.RLock()
 	defer a.smu.RUnlock()
+	return a.snapshotLocked(t)
+}
+
+// snapshotLocked returns a copy of t's state. The caller holds smu for reading or writing.
+func (a *availabilityTracker) snapshotLocked(t *torrent.Torrent) AvailabilitySnapshot {
 	var snap AvailabilitySnapshot
 	e := a.torrents[t]
 	if e == nil {
@@ -752,6 +767,47 @@ func (a *availabilityTracker) Snapshot(t *torrent.Torrent) AvailabilitySnapshot 
 		snap.Masters = append(snap.Masters, ms)
 	}
 	return snap
+}
+
+// Barrier waits until every event queued before the call has been applied, and returns true. If the tracker
+// closes before the barrier is reached, it returns false without waiting. It does not take smu or a library
+// lock, so it may be called from any goroutine outside a callback.
+func (a *availabilityTracker) Barrier() bool {
+	done := make(chan struct{})
+	a.qmu.Lock()
+	if a.closed {
+		a.qmu.Unlock()
+		return false
+	}
+	a.enqueueLocked(availabilityEvent{kind: eventBarrier, barrier: done})
+	a.qmu.Unlock()
+	select {
+	case <-done:
+		return true
+	case <-a.done:
+		return false
+	}
+}
+
+// SyncedSnapshot returns a snapshot of t taken by the run goroutine at its FIFO position: every event queued
+// before the call has been applied and no event queued after it has been applied to the returned snapshot. It
+// returns false if the tracker closes before the snapshot event is applied. It does not take a library lock, so
+// it may be called from any goroutine outside a callback.
+func (a *availabilityTracker) SyncedSnapshot(t *torrent.Torrent) (AvailabilitySnapshot, bool) {
+	reply := make(chan AvailabilitySnapshot, 1)
+	a.qmu.Lock()
+	if a.closed {
+		a.qmu.Unlock()
+		return AvailabilitySnapshot{}, false
+	}
+	a.enqueueLocked(availabilityEvent{kind: eventSnapshot, torrent: t, snapshot: reply})
+	a.qmu.Unlock()
+	select {
+	case snap := <-reply:
+		return snap, true
+	case <-a.done:
+		return AvailabilitySnapshot{}, false
+	}
 }
 
 // Close stops the run goroutine, the metadata watchers, and the disconnect closers, and waits for them to exit.

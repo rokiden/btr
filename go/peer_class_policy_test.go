@@ -262,6 +262,12 @@ type rawPeer struct {
 // sets the Fast Extension bit. It does not wait for the relay's answer.
 func dialRawPeer(t *testing.T, relay *net.TCPAddr, localIP string, infoHash metainfo.Hash, fast bool) *rawPeer {
 	t.Helper()
+	return dialRawPeerWithID(t, relay, localIP, infoHash, fast, "-BTRTEST-00000000001")
+}
+
+// dialRawPeerWithID is dialRawPeer with an explicit peer ID, for tests with more than one raw peer.
+func dialRawPeerWithID(t *testing.T, relay *net.TCPAddr, localIP string, infoHash metainfo.Hash, fast bool, peerID string) *rawPeer {
+	t.Helper()
 	dialer := net.Dialer{Timeout: 2 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(localIP)}}
 	conn, err := dialer.Dial("tcp", relay.String())
 	if err != nil {
@@ -276,7 +282,7 @@ func dialRawPeer(t *testing.T, relay *net.TCPAddr, localIP string, infoHash meta
 	copy(hs[1:1+protocolLen], protocolName)
 	copy(hs[20:28], reserved[:])
 	copy(hs[infoHashStart:infoHashEnd], infoHash[:])
-	copy(hs[peerIDStart:peerIDEnd], "-BTRTEST-00000000001")
+	copy(hs[peerIDStart:peerIDEnd], peerID)
 	if _, err := conn.Write(hs); err != nil {
 		t.Fatalf("send handshake: %v", err)
 	}
@@ -867,11 +873,14 @@ func TestSwarmSourceFeedsRelayDownloadWhenAllowed(t *testing.T) {
 		}
 	}
 
-	// Barrier. The relay closes the connection once neither side wants anything. Do not close the source's
-	// connection here: a closed connection stops callback dispatch for messages already read.
+	// Barrier. Drop the relay session so the relay closes the source connection. Do not close the
+	// source's connection here: a closed connection stops callback dispatch for messages already read.
 	tap, ok := dialer.lastTap()
 	if !ok {
 		t.Fatal("source did not dial through the wire tap")
+	}
+	if !f.registry.Drop(tt.hash) {
+		t.Fatal("Drop reported no session")
 	}
 	select {
 	case <-tap.readDone:
