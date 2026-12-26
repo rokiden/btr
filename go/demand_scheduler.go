@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -91,6 +92,10 @@ type demandScheduler struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
+
+	// demandPieces is the number of pieces currently missing from at least one connected master
+	// across all targets. It is updated by reconcile and read by the metrics collector.
+	demandPieces atomic.Int64
 }
 
 // scheduledTarget is the scheduler's per-torrent state. All fields except stop/stopOnce are guarded
@@ -165,6 +170,7 @@ func (s *demandScheduler) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.demandPieces.Store(0)
 		close(s.done)
 		for target := range s.targets {
 			target.stopOnce.Do(func() { close(target.stop) })
@@ -181,6 +187,12 @@ func (s *demandScheduler) Close() error {
 	})
 	s.wg.Wait()
 	return nil
+}
+
+// demandPieceCount returns the last reconciled count of pieces missing from at least one connected
+// master.
+func (s *demandScheduler) demandPieceCount() int64 {
+	return s.demandPieces.Load()
 }
 
 // addSession adds a newly registered session to the scheduler.
@@ -288,6 +300,7 @@ func (s *demandScheduler) reconcile() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
+		s.demandPieces.Store(0)
 		return
 	}
 
@@ -325,6 +338,24 @@ func (s *demandScheduler) reconcile() {
 			target.blocked = make([]bool, num)
 		}
 	}
+
+	var demand int64
+	for i := range views {
+		v := &views[i]
+		if !v.known {
+			continue
+		}
+		numMasters := len(v.snap.Masters)
+		if numMasters == 0 {
+			continue
+		}
+		for p := 0; p < v.numPieces; p++ {
+			if v.snap.PieceMasters[p] < numMasters {
+				demand++
+			}
+		}
+	}
+	s.demandPieces.Store(demand)
 
 	// Allow data download only after metadata is known and before any piece priority is changed.
 	// With all per-piece priorities still at their default None, AllowDataDownload cannot schedule a

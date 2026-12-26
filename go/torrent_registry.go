@@ -40,6 +40,8 @@ type torrentRegistry struct {
 	// clock supplies the lease time and the expiry timer. It is systemClock outside tests.
 	clock    leaseClock
 	sessions map[metainfo.Hash]*torrentSession
+	// expiredLeases counts leases torn down by expiry, not sessions removed by Drop or Close.
+	expiredLeases uint64
 	// expiry is the armed timer for the earliest deadline, or nil when no session has a deadline.
 	expiry leaseTimer
 	// scheduler gates downloads from master demand and buffer capacity. Tests that exercise only the
@@ -187,6 +189,15 @@ func (r *torrentRegistry) Lookup(infoHash metainfo.Hash) (*torrentSession, bool)
 	return s, ok
 }
 
+// leaseMetrics returns the number of active sessions and the number of expired leases. It
+// enforces due expirations first, like every other registry entry point.
+func (r *torrentRegistry) leaseMetrics() (active int, expired uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.syncLocked()
+	return len(r.sessions), r.expiredLeases
+}
+
 // Contains reports whether infoHash is registered.
 func (r *torrentRegistry) Contains(infoHash metainfo.Hash) bool {
 	_, ok := r.Lookup(infoHash)
@@ -255,6 +266,7 @@ func (r *torrentRegistry) expireDueLocked(now time.Time) int {
 		log.Printf("torrent session lease expired: hash=%x deadline=%s",
 			s.infoHash, s.leaseExpires.UTC().Format(time.RFC3339Nano))
 		r.removeLocked(s)
+		r.expiredLeases++
 		expired++
 	}
 	return expired

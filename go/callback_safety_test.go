@@ -28,6 +28,7 @@ func TestCallbackBodiesCallNoTorrentOrClientMethods(t *testing.T) {
 	callbackCode := map[string][]string{
 		"main.go":                {"newClientConfig", "peerDescription", "logPeerBitfield", "summarizeBitfield"},
 		"master_availability.go": {"install", "onPeerConnAdded", "onPeerClosed", "onReadMessage", "claimFromMessage", "packBitfield", "push", "pushClaim", "enqueueLocked"},
+		"metrics.go":             {"install", "onPeerConnAdded", "onPeerConnClosed", "onReadMessage"},
 	}
 
 	fset := token.NewFileSet()

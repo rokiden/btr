@@ -23,7 +23,7 @@ The `require` line keeps the upstream version `v1.66.2` as the fork's base versi
 
 ## Run
 
-`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all IPv4 interfaces are intended. Metrics are configured for `127.0.0.1:9100` by default; the endpoint is added in a later implementation step.
+`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all IPv4 interfaces are intended. `-metrics-listen` defaults to `127.0.0.1:9100` and must be an explicit loopback IP literal; non-loopback and unspecified addresses are rejected before any listener or storage is created. The metrics listener is separate from the control API and BitTorrent listeners.
 
 For the current host-network test, the host has `10.89.0.1` on the same network as qBittorrent (`10.89.0.209`). Bind only that interface and allow qBittorrent's source IP:
 
@@ -53,6 +53,7 @@ The library's own limit is 128 pending handshakes and 8 per IP. For incoming TCP
 ### Access control and firewalling
 
 - **Control API (`-api-listen`):** firewall this port so only the controller's WireGuard address can reach it. `-allow` is also checked in the app, but it is not a substitute for a firewall.
+- **Metrics (`-metrics-listen`):** binds a loopback address only and serves `/metrics`; it is not reachable on the public BitTorrent or WireGuard listeners. Firewall or local access controls still protect other local processes if needed.
 - **BitTorrent port (`-listen`):** do not restrict it to the master. The brief requires public peer sources, so the port accepts public TCP and uTP peers and the relay announces registered sessions to configured trackers, DHT, and PEX. A public peer can connect manually to a registered hash, so the port's reachability is not a discovery control. Public peers remain download sources only: the peer class policy never advertises availability or uploads piece data to them.
 - **Peer classes are the access control for BitTorrent.** `-allow` marks masters, which may receive piece availability and piece uploads. Every other peer is swarm (or unknown) and receives neither, whatever its source. The class policy does not restrict downloads from public sources.
 - **Firewall rules** protect unrelated services on the host and limit exposure. They do not separate masters from swarm peers on the BitTorrent port.
@@ -138,11 +139,39 @@ curl -sS -X PUT -H 'Content-Type: application/json' \
   http://10.89.0.1:51414/torrents/$H
 ```
 
+## Metrics
+
+`GET /metrics` is served on `-metrics-listen` (default `127.0.0.1:9100`, loopback-only) in Prometheus text format. Scrape it locally, for example:
+
+```sh
+curl -sS http://127.0.0.1:9100/metrics
+```
+
+The endpoint exports anacrolix's expvar metrics through a Prometheus collector under `go_expvar` (for example `go_expvar{key0="torrent",...}`). Unbounded peer-controlled dynamic keys are filtered before value serialization or traversal: the `mseCryptoProvides` map and the `torrent` map's `Extended messages written for protocol ...` keys. Those keys are created from remote peer input and retained permanently by the fork's expvar maps, so exporting them would make Prometheus label cardinality unbounded. Other anacrolix expvars remain exported, including `torrent` counters whose peer-derived components are bounded (for example holepunch message type, address family, and direction) and the fork's bounded maps. The relay adds these metrics:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `btr_buffer_used_bytes` | gauge | Piece buffer bytes charged to admitted pieces. |
+| `btr_buffer_capacity_bytes` | gauge | Fixed piece buffer capacity. |
+| `btr_buffer_reserved_bytes` | gauge | Bytes charged to incomplete admitted pieces. |
+| `btr_buffer_pinned_bytes` | gauge | Bytes held by active piece readers (in-flight uploads). |
+| `btr_buffer_free_bytes` | gauge | Uncharged bytes in the pool. |
+| `btr_buffer_pieces` | gauge | Admitted pieces. |
+| `btr_buffer_open_torrents` | gauge | Open buffer storage handles (active sessions). |
+| `btr_master_piece_demand_pieces` | gauge | Pieces missing from at least one connected master. |
+| `btr_active_leases` | gauge | Registered sessions whose leases have not expired. |
+| `btr_leases_expired_total` | counter | Sessions whose leases expired. |
+| `btr_peer_traffic_bytes_total` | counter | Peer-wire bytes, labelled by `class` (`master`, `swarm`, `unknown`) and `direction` (`received`, `sent`). |
+| `btr_public_upload_requests_total` | counter | Piece upload `Request` messages observed from public peer classes (`swarm`, `unknown`) before protocol validation. Production policy denies uploads to these classes; this is an attempt counter, not a count of confirmed policy-generated rejects. |
+
+Metric labels are bounded to the fixed `class` and `direction` values above; peer IP addresses and info hashes are never used as labels. Buffer, demand, and active-lease gauges return to their zero/baseline values when sessions are dropped or expire. If an in-flight reader still pins buffered data after its session is dropped or expires, `btr_buffer_used_bytes`, `btr_buffer_pinned_bytes`, and the admitted-piece count remain above baseline until the reader closes; `btr_buffer_free_bytes` stays below capacity. `btr_buffer_reserved_bytes` remains charged only when the pinned piece is incomplete. These occupancy gauges return to baseline once the reader releases the piece. Per-class traffic and public-upload-request counters are cumulative process lifetime counters and do not decrease on cleanup. Library traffic is sampled from peer connection stats on scrape and once more asynchronously when a connection closes, so a connection that ends between scrapes still contributes its final bytes.
+
 Connection lifecycle, peer IDs, reserved bits, extension-handshake capabilities, registration, and close events are logged by default. With `-wire-debug`, BITFIELD messages log the decoded wire bits: their count, set-bit count, set ranges, and bitmap hex. The piece count is not logged, because a callback cannot read it, and bits past the piece count are spare. Other peer-wire messages log their type and sizes without payload contents. `-debug` enables anacrolix's internal debug output, which may include torrent names or metadata-derived text.
 
 Run checks from this directory:
 
 ```sh
 go test ./...
+go test -race ./...
 go vet ./...
 ```

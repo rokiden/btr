@@ -21,9 +21,9 @@ const (
 	defaultGlobalUploadBytesPerSec   = 50 << 20  // 50 MiB/s master upload cap
 )
 
-// Config holds validated application settings. The metrics listener is accepted and validated but not yet
-// served. Lease durations are not configured here: each control API request supplies its own. The two
-// global peer-data limits are bytes per second; each is one limiter shared by all peer connections (see
+// Config holds validated application settings. The metrics listener serves /metrics on loopback.
+// Lease durations are not configured here: each control API request supplies its own. The two global
+// peer-data limits are bytes per second; each is one limiter shared by all peer connections (see
 // wireGlobalRateLimits).
 type Config struct {
 	BitTorrentListenAddr      string

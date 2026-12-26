@@ -13,12 +13,13 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// app owns the process resources. Its lifecycle closes them in reverse acquisition order: the control API
-// server and its listener, the torrent registry (dropping every session), the torrent client (which marks
-// itself closed, so anacrolix's accept loop stops once Accept fails), the handshake listener (closing its
-// pending sockets and its raw socket), the piece buffer, the BitTorrent listener, and then the storage
-// directory. The client does not close listeners passed to AddListener, so the handshake listener is closed
-// explicitly, after the client.
+// app owns the process resources. Its lifecycle closes them in reverse acquisition order: the metrics
+// server and listener, the control API server and listener, the torrent registry (dropping every session),
+// the demand scheduler, the master availability tracker, the peer traffic sampler, the torrent client
+// (which marks itself closed, so anacrolix's accept loop stops once Accept fails), the handshake listener
+// (closing its pending sockets and its raw socket), the piece buffer, the BitTorrent listener, and then the
+// storage directory. The client does not close listeners passed to AddListener, so the handshake listener
+// is closed explicitly, after the client.
 type app struct {
 	cfg         Config
 	dataDir     string
@@ -30,6 +31,12 @@ type app struct {
 	apiListener net.Listener
 	apiErr      <-chan error
 	lifecycle   *lifecycle
+	// metrics serves Prometheus metrics on its own loopback-only listener.
+	metrics         *relayMetrics
+	metricsListener net.Listener
+	metricsErr      <-chan error
+	// traffic samples per-class peer-wire traffic and counts public upload request attempts.
+	traffic *peerTrafficTracker
 	// availability holds each connected master's pieces. Its callbacks are installed in the client
 	// configuration. It closes before the client, which waits for connections that may be waiting on it.
 	availability *availabilityTracker
@@ -105,6 +112,8 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		return fail(fmt.Errorf("configure global rate limits: %w", err))
 	}
 	attachHandshakeRelease(clientCfg, slots)
+	traffic := newPeerTrafficTracker()
+	traffic.install(clientCfg)
 	// The tracker's callbacks are installed before the client exists. A callback may wait for queue room, so the
 	// tracker is registered after the client: it closes first and wakes those callbacks before the client's Close
 	// waits for its connections.
@@ -113,9 +122,13 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	client, err := newRelayClient(clientCfg)
 	if err != nil {
 		availability.Close()
+		traffic.Close()
 		return fail(fmt.Errorf("create torrent client: %w", err))
 	}
 	life.add("torrent client", func() error { return errors.Join(client.Close()...) })
+	// Registered after the client so the traffic sampler closes before the client, while connections
+	// are still available to its asynchronous close sampler.
+	life.add("peer traffic metrics", traffic.Close)
 	life.add("master availability", func() error {
 		availability.Close()
 		return nil
@@ -151,6 +164,28 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		}
 	}()
 
+	metrics, err := newRelayMetrics(buffer, scheduler, registry, traffic)
+	if err != nil {
+		return fail(fmt.Errorf("create metrics: %w", err))
+	}
+	metricsListener, err := net.Listen("tcp", cfg.MetricsListenAddr)
+	if err != nil {
+		return fail(fmt.Errorf("listen on %s: %w", cfg.MetricsListenAddr, err))
+	}
+	if tcpAddr, ok := metricsListener.Addr().(*net.TCPAddr); !ok || !tcpAddr.IP.IsLoopback() {
+		metricsListener.Close()
+		return fail(fmt.Errorf("metrics listener %s is not bound to loopback", metricsListener.Addr()))
+	}
+	life.add("metrics listener", closeListener(metricsListener))
+	metricsSrv := newMetricsServer(metrics)
+	life.addHTTPServer("metrics", metricsSrv)
+	metricsErr := make(chan error, 1)
+	go func() {
+		if err := metricsSrv.Serve(metricsListener); !errors.Is(err, http.ErrServerClosed) {
+			metricsErr <- err
+		}
+	}()
+
 	client.AddListener(incoming)
 
 	log.Printf("listening on %s; handshakes are accepted from any source only for registered hashes; TCP/uTP connectivity and public-source discovery are enabled; demand-driven piece downloads are gated by connected masters and the bounded buffer",
@@ -162,7 +197,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		apiListener.Addr())
 	log.Printf("global peer-data limits, shared by all peer connections: download %d bytes/sec (master and swarm peers), upload %d bytes/sec (piece data sent to masters); tracker and DHT traffic is not limited",
 		cfg.GlobalDownloadBytesPerSec, cfg.GlobalUploadBytesPerSec)
-	log.Printf("configured but not yet active: metrics=%s", cfg.MetricsListenAddr)
+	log.Printf("metrics listening on %s (GET /metrics; loopback only)", metricsListener.Addr())
 
 	return &app{
 		cfg:             cfg,
@@ -175,6 +210,10 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		apiListener:     apiListener,
 		apiErr:          apiErr,
 		lifecycle:       life,
+		metrics:         metrics,
+		metricsListener: metricsListener,
+		metricsErr:      metricsErr,
+		traffic:         traffic,
 		availability:    availability,
 		scheduler:       scheduler,
 		downloadLimiter: downloadLimiter,
@@ -220,5 +259,8 @@ func (a *app) wait(ctx context.Context) error {
 		err := a.incoming.FailErr()
 		log.Printf("handshake listener failed: %v; closing resources", err)
 		return errors.Join(append([]error{fmt.Errorf("handshake listener: %w", err)}, a.Close()...)...)
+	case err := <-a.metricsErr:
+		log.Printf("metrics server failed: %v; closing resources", err)
+		return errors.Join(append([]error{fmt.Errorf("metrics: %w", err)}, a.Close()...)...)
 	}
 }

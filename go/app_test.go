@@ -38,7 +38,10 @@ func testConfig(t *testing.T) Config {
 	cfg.BitTorrentListenAddr = freeLoopbackAddr(t)
 	for {
 		cfg.ControlAPIListenAddr = freeLoopbackAddr(t)
-		if cfg.ControlAPIListenAddr != cfg.BitTorrentListenAddr {
+		cfg.MetricsListenAddr = freeLoopbackAddr(t)
+		if cfg.ControlAPIListenAddr != cfg.BitTorrentListenAddr &&
+			cfg.MetricsListenAddr != cfg.BitTorrentListenAddr &&
+			cfg.MetricsListenAddr != cfg.ControlAPIListenAddr {
 			break
 		}
 	}
@@ -53,7 +56,7 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
-	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "handshake listener", "torrent client", "master availability", "demand scheduler", "torrent registry", "control api listener", "control api"}; !reflect.DeepEqual(got, want) {
+	if got, want := closerNames(a.lifecycle), []string{"storage dir", "bittorrent listener", "piece buffer", "handshake listener", "torrent client", "peer traffic metrics", "master availability", "demand scheduler", "torrent registry", "control api listener", "control api", "metrics listener", "metrics"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("registered resources = %v, want acquisition order %v", got, want)
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
@@ -71,13 +74,16 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	}
 
 	apiAddr := cfg.ControlAPIListenAddr
+	metricsAddr := cfg.MetricsListenAddr
 	waitForListener(t, apiAddr)
+	waitForListener(t, metricsAddr)
 
 	if errs := a.Close(); len(errs) != 0 {
 		t.Fatalf("Close() = %v, want no errors", errs)
 	}
 	requireNotListening(t, cfg.BitTorrentListenAddr)
 	requireNotListening(t, apiAddr)
+	requireNotListening(t, metricsAddr)
 	select {
 	case <-a.client.Closed():
 	default:
@@ -118,6 +124,27 @@ func TestStartAppAPIListenFailureReleasesResources(t *testing.T) {
 	requireNotListening(t, btAddr)
 }
 
+func TestStartAppMetricsListenFailureReleasesResources(t *testing.T) {
+	root := t.TempDir()
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	cfg := testConfig(t)
+	cfg.MetricsListenAddr = occupied.Addr().String()
+	btAddr := cfg.BitTorrentListenAddr
+	apiAddr := cfg.ControlAPIListenAddr
+
+	if _, err := startApp(cfg, root); err == nil || !strings.Contains(err.Error(), "listen on") {
+		t.Fatalf("startApp error = %v, want metrics listen failure", err)
+	}
+	requireEmptyDir(t, root)
+	requireNotListening(t, btAddr)
+	requireNotListening(t, apiAddr)
+}
+
 func TestAPIServeFailureStopsApp(t *testing.T) {
 	root := t.TempDir()
 	cfg := testConfig(t)
@@ -143,6 +170,34 @@ func TestAPIServeFailureStopsApp(t *testing.T) {
 	}
 	requireNotListening(t, cfg.BitTorrentListenAddr)
 	requireNotListening(t, cfg.ControlAPIListenAddr)
+	requireEmptyDir(t, root)
+}
+
+func TestMetricsServeFailureStopsApp(t *testing.T) {
+	root := t.TempDir()
+	cfg := testConfig(t)
+	a, err := startApp(cfg, root)
+	if err != nil {
+		t.Fatalf("startApp: %v", err)
+	}
+	waitForListener(t, cfg.MetricsListenAddr)
+
+	if err := a.metricsListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.wait(context.Background()) }()
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "metrics") {
+			t.Fatalf("wait() = %v, want metrics failure", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait did not return after metrics failure")
+	}
+	requireNotListening(t, cfg.BitTorrentListenAddr)
+	requireNotListening(t, cfg.ControlAPIListenAddr)
+	requireNotListening(t, cfg.MetricsListenAddr)
 	requireEmptyDir(t, root)
 }
 
