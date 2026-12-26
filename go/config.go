@@ -21,7 +21,8 @@ const (
 	defaultGlobalUploadBytesPerSec   = 50 << 20  // 50 MiB/s master upload cap
 )
 
-// Config holds validated application settings. The metrics listener serves /metrics on loopback.
+// Config holds validated application settings. The metrics listener defaults to loopback but can bind
+// any explicit IP address.
 // Lease durations are not configured here: each control API request supplies its own. The two global
 // peer-data limits are bytes per second; each is one limiter shared by all peer connections (see
 // wireGlobalRateLimits).
@@ -45,8 +46,8 @@ type Config struct {
 
 // DefaultConfig returns the default configuration. BitTorrentListenAddr and ControlAPIListenAddr have
 // no default: they are left empty and Validate reports them as required. The metrics listener defaults
-// to loopback, the master allowlist defaults to loopback, and the buffer and global limits follow the
-// recommended profile in the longer research document.
+// to loopback but is configurable; the master allowlist defaults to loopback, and the buffer and global
+// limits follow the recommended profile in the longer research document.
 func DefaultConfig() Config {
 	masters, err := parseCIDRs(defaultMasterAllowlist)
 	if err != nil {
@@ -81,7 +82,7 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 	fs.SetOutput(output)
 	fs.StringVar(&cfg.BitTorrentListenAddr, "listen", cfg.BitTorrentListenAddr, "required: BitTorrent TCP listen address as IP:port (IP literal; 0.0.0.0:port for all IPv4 interfaces)")
 	fs.StringVar(&cfg.ControlAPIListenAddr, "api-listen", cfg.ControlAPIListenAddr, "required: control API address as IP:port; must be a specific WireGuard interface address")
-	fs.StringVar(&cfg.MetricsListenAddr, "metrics-listen", cfg.MetricsListenAddr, "metrics address as IP:port; must be a loopback IP literal")
+	fs.StringVar(&cfg.MetricsListenAddr, "metrics-listen", cfg.MetricsListenAddr, "metrics address as IP:port (IP literal; default is loopback)")
 	fs.StringVar(&allow, "allow", allow, "comma-separated master peer CIDRs (also the control API allowlist)")
 	fs.IntVar(&cfg.MaxActiveTorrents, "max-torrents", cfg.MaxActiveTorrents, "maximum active torrents")
 	fs.DurationVar(&cfg.HandshakeTimeout, "handshake-timeout", cfg.HandshakeTimeout, "maximum time to inspect an incoming handshake; also the library handshake timeout")
@@ -127,8 +128,6 @@ func (c Config) Validate() error {
 	metricsIP, metricsPort, metricsErr := parseIPPort("-metrics-listen", c.MetricsListenAddr)
 	if metricsErr != nil {
 		errs = append(errs, metricsErr)
-	} else if !metricsIP.IsLoopback() {
-		errs = append(errs, fmt.Errorf("-metrics-listen %s: must be a loopback address", c.MetricsListenAddr))
 	}
 	if btErr == nil && apiErr == nil && metricsErr == nil {
 		// Exact duplicate endpoints are rejected here; overlapping wildcard binds are left to the OS.

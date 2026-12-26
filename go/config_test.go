@@ -189,8 +189,7 @@ func TestParseConfigRejectsInvalidValues(t *testing.T) {
 		{"api unspecified v6", []string{"-api-listen", "[::]:51414"}, "not an unspecified address"},
 		{"api hostname", []string{"-api-listen", "wg0:51414"}, "host must be an IP literal"},
 		{"api empty host", []string{"-api-listen", ":51414"}, "host must be an IP literal"},
-		{"metrics public", []string{"-metrics-listen", "10.20.0.1:9100"}, "must be a loopback address"},
-		{"metrics unspecified", []string{"-metrics-listen", "0.0.0.0:9100"}, "must be a loopback address"},
+		{"metrics zero port", []string{"-metrics-listen", "0.0.0.0:0"}, "port must be an integer from 1 to 65535"},
 		{"metrics hostname", []string{"-metrics-listen", "localhost:9100"}, "host must be an IP literal"},
 		{"empty allowlist", []string{"-allow", ""}, "at least one allowed peer CIDR"},
 		{"malformed allowlist", []string{"-allow", "not-a-cidr"}, "invalid allowed peer CIDR"},
@@ -246,6 +245,9 @@ func TestValidateAcceptsAddressForms(t *testing.T) {
 		{"api wireguard address", func(c *Config) { c.ControlAPIListenAddr = "10.20.0.1:51414" }},
 		{"api loopback", func(c *Config) { c.ControlAPIListenAddr = "127.0.0.1:51414" }},
 		{"metrics ipv6 loopback", func(c *Config) { c.MetricsListenAddr = "[::1]:9100" }},
+		{"metrics private ipv4", func(c *Config) { c.MetricsListenAddr = "10.20.0.2:9100" }},
+		{"metrics wildcard ipv4", func(c *Config) { c.MetricsListenAddr = "0.0.0.0:9100" }},
+		{"metrics wildcard ipv6", func(c *Config) { c.MetricsListenAddr = "[::]:9100" }},
 		{"metrics wider loopback", func(c *Config) { c.MetricsListenAddr = "127.0.0.2:9100" }},
 	}
 	for _, tt := range tests {
@@ -263,7 +265,7 @@ func TestValidateReportsAllInvalidFields(t *testing.T) {
 	cfg := validConfig()
 	cfg.MaxActiveTorrents = 0
 	cfg.MaxBufferBytes = 0
-	cfg.MetricsListenAddr = "10.0.0.1:9100"
+	cfg.MetricsListenAddr = "10.0.0.1:0"
 	err := cfg.Validate()
 	if err == nil {
 		t.Fatal("Validate() accepted three invalid fields")

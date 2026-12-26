@@ -122,24 +122,6 @@ func waitForMetricValue(t *testing.T, addr, name string, labels map[string]strin
 	return got
 }
 
-func firstNonLoopbackIPv4() net.IP {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil
-	}
-	for _, addr := range addrs {
-		ipNet, ok := addr.(*net.IPNet)
-		if !ok {
-			continue
-		}
-		ip := ipNet.IP.To4()
-		if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
-			return ip
-		}
-	}
-	return nil
-}
-
 func TestMetricsEndpointExposesLibraryAndRelayMetrics(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.MaxBufferBytes = 8 * pieceBlockSize
@@ -361,26 +343,14 @@ func TestMetricsConcurrentScrapes(t *testing.T) {
 	_ = a
 }
 
-func TestMetricsListenerBindingRestrictions(t *testing.T) {
-	for _, addr := range []string{"0.0.0.0:9100", "[::]:9100", "192.0.2.1:9100", "localhost:9100"} {
-		t.Run(addr, func(t *testing.T) {
-			cfg := testConfig(t)
-			cfg.MetricsListenAddr = addr
-			root := t.TempDir()
-			if _, err := startApp(cfg, root); err == nil || !strings.Contains(err.Error(), "-metrics-listen") {
-				t.Fatalf("startApp with metrics %q = %v, want -metrics-listen validation error", addr, err)
-			}
-			requireEmptyDir(t, root)
-		})
-	}
-
+func TestMetricsListenerDefaultBindingAndSeparation(t *testing.T) {
 	cfg := testConfig(t)
 	a := startRateTestApp(t, cfg)
 	waitForListener(t, cfg.MetricsListenAddr)
 	waitForListener(t, cfg.ControlAPIListenAddr)
 	tcpAddr, ok := a.metricsListener.Addr().(*net.TCPAddr)
 	if !ok || !tcpAddr.IP.IsLoopback() {
-		t.Fatalf("metrics listener address = %v, want a loopback TCP address", a.metricsListener.Addr())
+		t.Fatalf("default metrics listener address = %v, want loopback TCP address", a.metricsListener.Addr())
 	}
 
 	// The control API listener does not serve /metrics.
@@ -394,23 +364,82 @@ func TestMetricsListenerBindingRestrictions(t *testing.T) {
 		t.Fatalf("control API /metrics status = %d, want 404", resp.StatusCode)
 	}
 
-	// A non-loopback local interface address cannot reach the metrics listener.
-	if ip := firstNonLoopbackIPv4(); ip != nil {
-		_, port, err := net.SplitHostPort(cfg.MetricsListenAddr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip.String(), port), 300*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			t.Fatalf("metrics reachable on non-loopback interface %s", ip)
-		}
+	if errs := a.Close(); len(errs) != 0 {
+		t.Fatalf("Close: %v", errs)
+	}
+	requireNotListening(t, cfg.MetricsListenAddr)
+}
+
+func TestMetricsListenerWildcardBinding(t *testing.T) {
+	_, port, err := net.SplitHostPort(freeLoopbackAddr(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t)
+	cfg.MetricsListenAddr = net.JoinHostPort("0.0.0.0", port)
+	a := startRateTestApp(t, cfg)
+	loopbackAddr := net.JoinHostPort("127.0.0.1", port)
+	waitForListener(t, loopbackAddr)
+
+	tcpAddr, ok := a.metricsListener.Addr().(*net.TCPAddr)
+	if !ok || !tcpAddr.IP.IsUnspecified() {
+		t.Fatalf("metrics listener address = %v, want wildcard TCP address", a.metricsListener.Addr())
+	}
+	if body := scrapeMetrics(t, loopbackAddr); !strings.Contains(body, "btr_buffer_capacity_bytes") {
+		t.Fatalf("wildcard metrics response lacks buffer metrics: %q", body)
 	}
 
 	if errs := a.Close(); len(errs) != 0 {
 		t.Fatalf("Close: %v", errs)
 	}
-	requireNotListening(t, cfg.MetricsListenAddr)
+	requireNotListening(t, loopbackAddr)
+}
+
+func TestMetricsListenerSpecificInterfaceBinding(t *testing.T) {
+	ip := firstNonLoopbackIPv4()
+	if ip == nil {
+		t.Skip("no non-loopback IPv4 interface address")
+	}
+	_, port, err := net.SplitHostPort(freeLoopbackAddr(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := net.JoinHostPort(ip.String(), port)
+	cfg := testConfig(t)
+	cfg.MetricsListenAddr = addr
+	a := startRateTestApp(t, cfg)
+	waitForListener(t, addr)
+
+	tcpAddr, ok := a.metricsListener.Addr().(*net.TCPAddr)
+	if !ok || !tcpAddr.IP.Equal(ip) {
+		t.Fatalf("metrics listener address = %v, want interface address %s", a.metricsListener.Addr(), ip)
+	}
+	if body := scrapeMetrics(t, addr); !strings.Contains(body, "btr_buffer_capacity_bytes") {
+		t.Fatalf("interface-bound metrics response lacks buffer metrics: %q", body)
+	}
+
+	if errs := a.Close(); len(errs) != 0 {
+		t.Fatalf("Close: %v", errs)
+	}
+	requireNotListening(t, addr)
+}
+
+func firstNonLoopbackIPv4() net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipNet.IP.To4()
+		if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+			return ip
+		}
+	}
+	return nil
 }
 
 func TestMetricsListenerIPv6Loopback(t *testing.T) {

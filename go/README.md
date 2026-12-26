@@ -31,7 +31,7 @@ Configuration flags:
 | --- | --- | --- |
 | `-listen` | required | BitTorrent TCP listen address as `IP:port` (IP literal; `0.0.0.0:port` for all IPv4 interfaces). A UDP socket for uTP/DHT uses the same address and port. |
 | `-api-listen` | required | Control API listen address as `IP:port` (IP literal; must not be unspecified). |
-| `-metrics-listen` | `127.0.0.1:9100` | Metrics listen address as `IP:port` (loopback IP literal only). |
+| `-metrics-listen` | `127.0.0.1:9100` | Configurable metrics bind address as `IP:port` (IP literal; supports a container interface or wildcard address). |
 | `-allow` | `127.0.0.1/32,::1/128` | Comma-separated master peer CIDRs; also the control API allowlist. At least one is required; individual `/0` and IPv4-mapped `/96` entries are rejected. |
 | `-max-torrents` | `8` | Maximum active torrent sessions; at least 1. |
 | `-handshake-timeout` | `5s` | Incoming handshake inspection deadline and library handshake timeout; positive. |
@@ -41,7 +41,7 @@ Configuration flags:
 | `-debug` | `false` | Enable anacrolix debug logs. |
 | `-wire-debug` | `false` | Log each peer-wire message without payload contents. |
 
-`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). All listener ports must be integers from 1 to 65535; port 0 and hostnames are rejected. Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all IPv4 interfaces are intended. The relay binds a UDP socket on the `-listen` address and port for uTP and DHT, so allow both TCP and UDP there. `-metrics-listen` defaults to `127.0.0.1:9100` and must be an explicit loopback IP literal; non-loopback and unspecified addresses are rejected before any listener or storage is created. The metrics listener is separate from the control API and BitTorrent listeners.
+`-listen` and `-api-listen` have no defaults and must be given explicitly as `IP:port` (IP literals only). All listener ports must be integers from 1 to 65535; port 0 and hostnames are rejected. Set `-api-listen` to a specific IP assigned to the WireGuard interface; validation rejects unspecified addresses but does not verify interface membership. Use `0.0.0.0:port` on `-listen` only if all IPv4 interfaces are intended. The relay binds a UDP socket on the `-listen` address and port for uTP and DHT, so allow both TCP and UDP there. `-metrics-listen` also accepts an explicit IP literal and port, including a specific container interface or wildcard (`0.0.0.0:port` / `[::]:port`); its default remains `127.0.0.1:9100`. Hostnames are rejected, and the metrics listener remains separate from the control API and BitTorrent listeners. It has no authentication, so constrain non-loopback access with the container network, port publication, and/or firewall.
 
 `-max-buffer-bytes` capacity is rounded down to a whole number of 16 KiB piece blocks; the remainder below one block is unused, and a value below one block is rejected. `-allow` validation checks each CIDR entry: it rejects a single `/0` entry and a single IPv4-mapped `/96` entry, but does not detect a union of entries that together cover every address (for example two halves of the IPv4 space). Keep `-allow` to explicit master CIDRs.
 
@@ -75,7 +75,7 @@ The library's own limit is 128 pending handshakes and 8 per IP. For incoming TCP
 ### Access control and firewalling
 
 - **Control API (`-api-listen`):** firewall this port so only the controller's WireGuard address can reach it. `-allow` is also checked in the app, but it is not a substitute for a firewall.
-- **Metrics (`-metrics-listen`):** binds a loopback address only and serves `/metrics`; it is not reachable on the public BitTorrent or WireGuard listeners. Firewall or local access controls still protect other local processes if needed.
+- **Metrics (`-metrics-listen`):** serves `/metrics` on its configured address; the default is loopback, but container deployments may need a container interface or wildcard bind. The metrics server has no authentication. Restrict reachability with container networking, host port publication, and/or firewall rules; do not expose it publicly unless intended. It remains separate from the public BitTorrent and WireGuard API listeners.
 - **BitTorrent port (`-listen`):** do not restrict it to the master. Allow both TCP and UDP on this port: TCP carries incoming peer wire and UDP is the shared uTP/DHT socket on the same address and port. The brief requires public peer sources, so the port accepts public TCP and uTP peers and the relay announces registered sessions to configured trackers, DHT, and PEX. A public peer can connect manually to a registered hash, so the port's reachability is not a discovery control. Public peers remain download sources only: the peer class policy never advertises availability or uploads piece data to them.
 - **Peer classes are the access control for BitTorrent.** `-allow` marks masters, which may receive piece availability and piece uploads. Every other peer is swarm (or unknown) and receives neither, whatever its source. The class policy does not restrict downloads from public sources.
 - **Firewall rules** protect unrelated services on the host and limit exposure. They do not separate masters from swarm peers on the BitTorrent port.
@@ -164,11 +164,13 @@ curl -sS -X PUT -H 'Content-Type: application/json' \
 
 ## Metrics
 
-`GET /metrics` is served on `-metrics-listen` (default `127.0.0.1:9100`, loopback-only) in Prometheus text format. Scrape it locally, for example:
+`GET /metrics` is served on the configurable `-metrics-listen IP:port` address in Prometheus text format. It defaults to `127.0.0.1:9100`; for a bridge-networked container, bind to the container interface or `0.0.0.0:9100` and restrict the published host port/network to the scraper. Example local scrape when the endpoint is available on the host loopback:
 
 ```sh
 curl -sS http://127.0.0.1:9100/metrics
 ```
+
+For a bridge-networked container scraped from the VPS host, run the app with `-metrics-listen 0.0.0.0:9100` and publish the container port only on host loopback (for example, `127.0.0.1:9100:9100`). If Prometheus runs in another container, attach both containers to a private network and scrape the relay's container address. Do not publish the endpoint on a public interface unless that exposure is intentional.
 
 The endpoint exports anacrolix's expvar metrics through a Prometheus collector under `go_expvar` (for example `go_expvar{key0="torrent",...}`). The top-level `memstats` expvar is intentionally omitted, like missinggo's collector. Unbounded peer-controlled dynamic keys are filtered before value serialization or traversal: the `mseCryptoProvides` map and the `torrent` map's `Extended messages written for protocol ...` keys. Those keys are created from remote peer input and retained permanently by the fork's expvar maps, so exporting them would make Prometheus label cardinality unbounded. Other anacrolix expvars remain exported, including `torrent` counters whose peer-derived components are bounded (for example holepunch message type, address family, and direction) and the fork's bounded maps. The relay adds these metrics:
 

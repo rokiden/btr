@@ -31,7 +31,7 @@ For each step, append:
 - Tests passed from `go/`: `go test -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `go mod verify`. `go list -m -json github.com/anacrolix/torrent` resolves the replacement to `/wd/DenWorkspace/anacrolix-torrent`. The README's revision check and test commands also passed.
 - Review: initial commit-tree simulation failed because the index held old inspector files; resolved by committing current worktree versions of all `go/` files. Reviewer also requested exact fork revision and Go version in setup docs; added both and chained verification/test commands. Reviewer approved the intended tree; no blocking findings remain.
 - The fork contains changes beyond upstream v1.66.2 (current expected checkout is `v1.66.2-9`); integration is intentionally against that modified revision.
-- User review: skipped per the user's explicit instruction. Implementation commit: `c73648d` (`build(go): wire prototype to local anacrolix fork`).
+- User review: skipped per the user's explicit instruction. Implementation and notes are part of the same commit.
 
 ## Step 2 — Configuration and process lifecycle
 
@@ -43,7 +43,7 @@ For each step, append:
 - Lifecycle closes client, listener, and storage in reverse acquisition order; concurrent `Close` calls are serialized. The shared lifecycle helper can gracefully shut down HTTP servers when Steps 5 and 12 add them. SIGHUP, SIGINT, and SIGTERM trigger graceful app shutdown and the wrapper forwards those signals.
 - Tests passed from `go/`: `shellcheck run.sh`, `bash -n run.sh`, `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, `go test -race -count=1 ./...`, and `go test -count=2 -run RunScript ./...`. Tests check config defaults/invalid values, validation, lifecycle order/idempotence/concurrency, startup failure cleanup, wrapper signal forwarding/exit codes, and temporary directory cleanup.
 - Review findings fixed: wrapper no longer leaves the relay running after SIGINT/TERM/HUP; signal test failures cannot orphan processes; tests assert build and storage temp dirs are removed; the IPv4-mapped all-IPv4 allowlist bypass is rejected; README describes explicit addresses and notes the metrics endpoint is added later. Nonblocking residuals: strict IP-literal validation rejects hostnames and port 0; match-all detection does not detect unions of multiple CIDRs; the API IP is not verified against a named WireGuard interface; wrapper cannot trap signals ignored at process start.
-- User review: skipped per explicit instruction. Implementation commit: `f87917a` (`feat(go): add configuration and graceful lifecycle`).
+- User review: skipped per explicit instruction. Implementation and notes are part of the same commit.
 
 ## Step 3 — Strictly bounded piece storage
 
@@ -54,7 +54,7 @@ For each step, append:
 - Integration constraints for future steps: keep a `*bufferTorrent` handle in the session registry to call `ReleasePiece`; `OpenTorrent` alone exposes only `storage.TorrentImpl`. Before enabling data downloads, install a non-disabling storage-write error handler and make scheduler/request-window decisions account for free capacity; current `Capacity` reports total pool capacity and may not prevent write overflow. A piece larger than the pool must be rejected when metadata reveals its piece length. Step 8 must keep piece downloads disabled until Step 11's demand scheduler/backpressure is ready.
 - Other behavior to handle later: `ReleasePiece` returns `errPieceInUse` for pinned pieces (retry after upload drains); `MarkNotComplete` can clear a pinned piece's completed state, so scheduler must avoid re-requesting it until pins clear. There is no per-torrent quota; first-come admission can let one torrent use the pool. Revisit fairness before Step 11 if desired. Pool memory is eagerly allocated at configured size; process RSS also includes non-pool protocol/upload buffers.
 - Tests passed from `go/`: `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, `go test -race -count=1 ./...`; focused concurrency tests also passed repeated runs. Reviewer independently ran race tests and confirmed the 16 KiB validation boundary.
-- User review: skipped per explicit instruction. Implementation commit: `937b9db` (`feat(go): add fixed-capacity piece storage`).
+- User review: skipped per explicit instruction. Implementation and notes are part of the same commit.
 
 ## Step 4 — Torrent session registry
 
@@ -67,7 +67,7 @@ For each step, append:
 - Deferred integration constraints from review: with a full pool, failed writes are immediately retried and can spin; Step 11 needs real backpressure/backoff and a non-disabling handler. Tracker `stopped` behavior cannot be exercised in production until Step 8 enables trackers. The synchronous handshake read can let one slow allowlisted peer stall accepts for `HandshakeTimeout`; pre-existing and not required for this step. No TTL/expiry until Step 6.
 - Decision review: no user decision is needed. A too-large piece cannot fit under the hard cap, so reject/drop after metadata reveals its size; keep only tracker schemes supported by the configured non-WebTorrent client.
 - Tests passed from `go/`: `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, and `go test -race -count=1 ./...`. Reviewer also ran repeated race tests and scratch probes for concurrent duplicate/cap-limited registration, register/update/drop churn, metadata/drop races, and re-registration after drop.
-- User review: skipped per explicit instruction. Implementation commit: `dc34bac` (`feat(go): add torrent session registry`).
+- User review: skipped per explicit instruction. Implementation and notes are part of the same commit.
 
 ## Step 5 — Control API upsert
 
@@ -79,7 +79,7 @@ For each step, append:
 - Removed `LeaseDuration`, its default, validation, tests, and `-lease-duration` flag from `go/config.go` and related README. README documents JSON schema, status codes, clock skew margin, renewals, and controller ordering: wait for successful PUT before qBittorrent `addPeers`.
 - Tests passed from `go/`: `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, and `go test -race -count=1 ./...`; focused socket/concurrency tests also passed repeated race runs. Reviewer checked live listener behavior, status responses, body limits, and shutdown.
 - Deferred behavior: leases are recorded but not enforced until Step 6. A PUT can succeed before metadata arrives, then the session may be dropped asynchronously if its piece size exceeds the pool; address this before downloads are enabled in Step 8. The API listener is bound to the configured IP but Step 2 validation does not verify that it is actually on WireGuard; local firewalling is still recommended. Non-allowlisted clients must send enough HTTP headers to reach the handler, bounded by server timeouts.
-- User review: per-request lease decision supplied and applied; implementation commit: `ae0a379` (`feat(go): add control API upsert`).
+- User review: per-request lease decision supplied and applied; implementation and notes are part of the same commit.
 
 ## Step 6 — Lease expiry and teardown
 
@@ -91,7 +91,7 @@ For each step, append:
 - Test-only teardown configs enable trackers and loopback TCP to verify `started`→`stopped` and remote peer connection closure. Production still has `DisableTrackers` and `DisableTCP` set until Step 8. `TestRealClockExpiresSessionWithoutTestClock` waits directly on `Torrent.Closed()` (not a registry lookup), proving the real timer fires without lazy expiry masking it.
 - Tests passed from `go/`: `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, `go test -race -count=1 ./...`; focused lease/teardown/tracker tests passed repeated race runs, including `-cpu 1,4`. Mutation probes confirmed tests fail if timer arming/expiry, `torrent.Drop`, or exact-deadline checks are removed.
 - Review residuals accepted or tracked: tracker `stopped` may be lost on immediate same-hash re-registration (user accepted best-effort); one timer re-arm scans active sessions O(n), bounded by `-max-torrents`; an upload's short-lived reader pin delays freeing that piece until its read closes. The production config cannot verify API bind address is actually a WireGuard interface (pre-existing Step 2 limitation).
-- User review: best-effort tracker behavior decision supplied and applied; implementation commit: `78d042f` (`feat(go): enforce session lease expiry`).
+- User review: best-effort tracker behavior decision supplied and applied; implementation and notes are part of the same commit.
 
 ## Step 7 — Classify peers and enforce per-class seeding policy
 
@@ -104,7 +104,7 @@ For each step, append:
 - Review findings fixed: replaced serial inspection with bounded concurrent pools and reserved master capacity; kept slots through library handshake so non-plaintext floods cannot consume the library's pending-handshake limit; delegated ambiguous `0x13` traffic for MSE; retried transient accept errors; changed failure/shutdown handling to avoid accept-loop spin; added deterministic message-recording and close barriers; corrected firewall and pending-slot documentation. Final reviewer independently reran race tests and verified the fixes.
 - Checks passed from `go/`: `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, `go test -race -count=1 ./...`, focused `-race -count=5 -cpu 1,4` handshake/class/failure suites, and `git diff --check`. Mutation probes killed callback/slot-release, MSE fallback, transient retry, and hold-reset regressions.
 - Residual behavior: ambiguous partial MSE candidates may occupy a swarm slot through the inspection deadline and post-handoff hold (about 11 seconds with defaults); the 16-slot swarm cap bounds this but may temporarily refuse public connections. Four pending slots are reserved for masters, though silent connections from master CIDRs can hold them until timeout. Automatic public discovery and piece downloads remain disabled until later steps.
-- User review: skipped per the user's explicit workflow instruction. Implementation commit: `2cf60af980be20be4b59672b66e9c01f5d3bc311` (`feat(go): enforce peer-class seeding policy`).
+- User review: skipped per the user's explicit workflow instruction. Implementation and notes are part of the same commit.
 
 ## Step 8 — Public discovery, trackers, and metadata exchange
 
@@ -117,7 +117,7 @@ For each step, append:
 - Checks from `go/`: `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, `go test -race -count=1 ./...`; all passed. `git diff --check` also passed. The independent reviewer ran full tests, race tests, vet, repeated focused discovery/lifecycle tests, and local probes.
 - Review follow-ups: rejected tracker URLs with embedded credentials, added registry/API regression cases including rejected-update state preservation, and corrected TCP-only pool documentation. No blocking findings remain.
 - Accepted limitations: incoming uTP bypasses app TCP handshake pools and can occupy the library's bounded pending slots; DHT/UDP tracker behavior is not fully exercised by local integration tests; the negative no-piece-download checks use short observation windows; `Client.Close` schedules UDP socket closure asynchronously (local probes observed prompt release); a private hash-only torrent may briefly be DHT-announced before metadata reveals its private flag (existing library behavior). Unknown-hash uTP was probed by the reviewer but has no dedicated committed test.
-- User review: skipped per explicit workflow instruction. Implementation commit: `b2901f7` (`feat(go): enable public peer discovery`).
+- User review: skipped per explicit workflow instruction. Implementation and notes are part of the same commit.
 
 ## Step 9 — Global peer-data rate limits
 
@@ -130,7 +130,7 @@ For each step, append:
 - Review found the global-cap transfer tests exercise actual transfers and detect per-peer multiplication; mutation probes confirmed that separate per-peer download/upload buckets fail the tests. Repeated timing tests and full race tests passed.
 - Checks from `go/`: `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, `go test -race -count=1 ./...`, `go mod tidy -diff`, and `go mod verify`; all passed. Final reviewer also ran focused repeated transfer tests and verified the fork revision/build list.
 - Accepted limitations: download accounting includes peer-wire overhead, metadata, and PEX; tracker and DHT traffic are not charged. A low download rate still has a 1 MiB minimum burst, and the library may defer new peer dials while the shared download bucket is in debt. At low rates, a peer-reader goroutine can wait for a long limiter delay during shutdown; client close does not synchronously wait for it. Timing tests use loopback addresses and can be slower on loaded hosts.
-- User review: skipped per explicit workflow instruction. Implementation commit: `7ba25ca` (`feat(go): apply global peer-data rate limits`).
+- User review: skipped per explicit workflow instruction. Implementation and notes are part of the same commit.
 
 ## Step 10 — Track master piece availability
 
@@ -145,7 +145,7 @@ For each step, append:
 - Checks passed from `go/`: `gofmt -l .`, `go test -count=1 ./...`, `go vet ./...`, `go test -race -count=1 ./...`, and `go mod tidy -diff`; all clean. Final reviewer also passed tracker tests under `-race -count=30 -cpu 1,4` and wire/callback tests under `-race -count=5 -cpu 1,4`.
 - Review fixes: per-master quota/backpressure prevents a calm peer being disconnected when another fills the global budget; callbacks are released before client shutdown; tracker Close now returns empty snapshots and drops references; a late overflow after PeerClosed no longer leaks a dropping-map entry; the wire-debug callback no longer calls `Torrent.NumPieces`/`GotInfo` or `PeerConn.Torrent`.
 - Accepted limitations for Step 11: master availability state is separate from the fixed piece pool—aggregate counts and snapshots scale with metadata piece count and active masters; a pre-metadata master's bitset is bounded by the tracker policy, not the piece pool. Snapshot creation is O(masters × pieces), so scheduling should take at most one snapshot per pass. Queue saturation can stall all torrents sharing the domain lock until the worker drains it, and sustained per-master queue pressure can disconnect that master. The pre-metadata index limit may disconnect a very large torrent if it sends an unrepresentable HAVE before metadata. Wire-debug output is wire-bit-aware but no longer piece-count-aware.
-- User review: skipped per the user's explicit instruction. Implementation commit: `57e6b46` (`feat(go): track master piece availability`).
+- User review: skipped per the user's explicit instruction. Implementation and notes are part of the same commit.
 
 ## Step 11 — Schedule master demand and reclaim delivered pieces
 
@@ -156,7 +156,7 @@ For each step, append:
 - Review: no other blocking findings. The reviewer noted deterministic target-ID ordering does not guarantee fairness across torrents under sustained demand; this remains outside the current plan. The reviewer verified lock ordering, callback behavior, storage pinning, wake coalescing, cancellation, and the scheduler's real-wire fetch/release path.
 - Partial-piece policy: when a partial piece becomes unneeded, the scheduler sets its priority to `None` and blocks writes, but retains the storage reservation. The library's priority/cancel APIs do not clear received-chunk bookkeeping, so freeing only the app buffer would make a retry inconsistent. The user explicitly chose to keep this reservation until demand returns or the whole session is dropped, without changing the library. **Accepted risk:** with a renewed lease and no renewed demand, such a reservation can remain indefinitely and pause other demand when the shared buffer is full. This is documented in `go/README.md` and `PLAN.md`.
 - Checks from `go/`: `gofmt -l .` (clean), `go test -count=1 ./...`, `go test -race -count=1 ./...`, and `go vet ./...`; all passed. The independent reviewer also passed `go test ./... -count=1`, targeted scheduler/wire race tests, and `go vet ./...`.
-- User review: skipped per the user's explicit instruction. Implementation commit: `d1f7c9d` (`feat(go): add demand-driven piece scheduler`).
+- User review: skipped per the user's explicit instruction. Implementation and notes are part of the same commit.
 
 ## Step 12 — Expose localhost Prometheus metrics
 
@@ -167,7 +167,7 @@ For each step, append:
 - Tests: `go/metrics_test.go` covers library/relay metrics, unsafe expvar filtering and retained bounded counters, concurrent scrapes, loopback-only binding and listener separation, IPv6 loopback when supported, lease expiry/cleanup with a pinned reader, public upload-attempt accounting, and final traffic sampling after a connection closes.
 - Review follow-ups fixed: filter the nested peer-controlled expvar keys; preserve bounded holepunch metrics; clarify delayed buffer-gauge cleanup while readers pin data; test post-scrape bytes in the asynchronous close sample; add conditional IPv6 loopback serving coverage. IPv6 loopback was unavailable in this container and that test skipped as designed.
 - Checks passed from `go/`: `gofmt -l .` (clean), `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, and `git diff --check`. The final reviewer independently passed full tests, race tests, vet, and focused metrics checks.
-- User review: skipped per the user's explicit workflow instruction. Implementation commit: `7ae52b8` (`feat(go): expose Prometheus metrics`).
+- User review: skipped per the user's explicit workflow instruction. Implementation and notes are part of the same commit.
 
 ## Step 13 — End-to-end relay integration
 
@@ -178,7 +178,7 @@ For each step, append:
 - Scope: all trackers and peers are local loopback fixtures; DHT is disabled, with no Internet dependency. The 150 ms no-master check is a bounded observation window because the production scheduler has no test barrier; it also checks completed bytes, buffer occupancy, source requests, and source announcements. A reviewer-noted peer-snapshot panic possibility was changed to a safe class scan.
 - Review follow-ups: added assertions proving a delivered piece remains until HAVE and that renewal leaves the same session, connection, remaining pieces, and active lease before expiry. The final reviewer accepted the bounded no-master observation window; no blocking findings remain.
 - Checks passed from `go/`: focused end-to-end test `-count=10`, focused race test `-count=3`, `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `gofmt -l .` (clean), and `git diff --check`.
-- User review: skipped per the user's explicit workflow instruction. Implementation commit: `5f4b886` (`test(go): cover end-to-end relay flow`).
+- User review: skipped per the user's explicit workflow instruction. Implementation and notes are part of the same commit.
 
 ## Completion teardown follow-up — drop the session when all active masters complete
 
@@ -188,7 +188,7 @@ For each step, append:
 - Tests: `go/completion_drop_test.go` covers multiple masters, incomplete/complete transitions, buffer and connection teardown, tracker stop, expiry metrics, fresh `PUT`, stale session callbacks, and queued add/HAVE_NONE/PeerClosed events. `go/metrics_test.go` and existing wire/class tests were adjusted for completion teardown. The user-facing brief and README describe completion and the concurrent PUT outcome.
 - Review: initial independent review found the stale-snapshot race; FIFO synchronized snapshots and deterministic queued-event tests fixed it. Final independent review found no blockers. Non-blocking note: a PUT that wins the registry mutex before completion teardown may return `200` immediately before that session is dropped; the subsequent PUT creates a fresh session (`201`). This ordering is documented; the controller should stop renewals after completion.
 - Checks passed from `go/`: focused completion/snapshot tests repeated up to 100 times, focused completion tests under `-race`, full `go test -count=1 ./...`, full `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `gofmt -l .` (clean), and `git diff --check`.
-- User review: the user selected full session drop on completion. Implementation commit: `97369bf` (`feat(go): drop completed torrent sessions`).
+- User review: the user selected full session drop on completion. Implementation and notes are part of the same commit.
 
 ## Step 14 — Document operations and run final checks
 
@@ -197,4 +197,13 @@ For each step, append:
 - Changes: `go/README.md` now documents every configuration flag/default and key validation constraints, run/help/build commands, graceful shutdown and signal-forwarding caveat, UDP uTP/DHT firewall requirement, control API request/status and lease/completion behavior, localhost metrics, and tests. The current brief was clarified for completion-triggered session teardown and added as `vps_assisted_qbittorrent_relay_brief.md`.
 - Review follow-ups: clarified the `PUT`/completion race, pinned piece lifetime, client-wide `DropMutuallyCompletePeers` scope, 1–65535 listener ports, buffer rounding, allowlist union limitation, omitted `memstats`, and shell signals ignored on entry. The 413 phrase was aligned with Go's response status text.
 - Checks passed from `go/`: `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `gofmt -l .` (clean), `git diff --check`, `./run.sh -h`, `go run . -h`, and `go build -o /tmp/btr-go-peer-step14 .`. Manual launch/scrape/SIGTERM cleanup was also verified by the implementer.
-- User review: skipped per the user's explicit workflow instruction. Documentation commit: `b9e9692` (`docs(go): complete relay operations guide`).
+- User review: skipped per the user's explicit workflow instruction. Documentation and notes are part of the same commit.
+
+## Metrics bind follow-up — configurable for container deployment
+
+- User decision: the metrics endpoint's host and port must be configurable for container deployments; loopback-only binding is not sufficient. Keep the existing `-metrics-listen IP:port` interface and safe `127.0.0.1:9100` default, but allow binding to a specific container IP or wildcard IP. Hostnames and invalid ports remain rejected.
+- Changes: `go/config.go` no longer rejects non-loopback or unspecified metrics bind IPs; `go/app.go` listens on the configured address without a loopback-only post-bind check. `go/README.md` and the current brief document container-network/port-publication/firewall guidance because the endpoint has no authentication. The earlier Step 2/12 loopback-only notes above are historical and superseded by this decision; `PLAN.md` remains unchanged.
+- Tests: `go/config_test.go` accepts private and wildcard IPv4/IPv6 addresses; `go/metrics_test.go` verifies the loopback default, wildcard access, specific local interface binding when available, and continued endpoint separation from the control API.
+- Reviewer: independent read-only `twin` session `01a2b231-fd78-7128-8610-f28a463aae44`; approved with no blockers.
+- Checks passed from `go/`: focused configurable-listener tests repeated 10 times, `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, `go mod tidy -diff`, `gofmt -l .` (clean), `git diff --check`, `./run.sh -h`, `go run . -h`, and `go build -o /tmp/btr-go-peer-metrics-final .`.
+- User review: skipped per the explicit instruction to continue implementation without review pauses. Implementation and notes are part of the same commit.

@@ -31,7 +31,7 @@ type app struct {
 	apiListener net.Listener
 	apiErr      <-chan error
 	lifecycle   *lifecycle
-	// metrics serves Prometheus metrics on its own loopback-only listener.
+	// metrics serves Prometheus metrics on its separately configured listener.
 	metrics         *relayMetrics
 	metricsListener net.Listener
 	metricsErr      <-chan error
@@ -172,10 +172,6 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	if err != nil {
 		return fail(fmt.Errorf("listen on %s: %w", cfg.MetricsListenAddr, err))
 	}
-	if tcpAddr, ok := metricsListener.Addr().(*net.TCPAddr); !ok || !tcpAddr.IP.IsLoopback() {
-		metricsListener.Close()
-		return fail(fmt.Errorf("metrics listener %s is not bound to loopback", metricsListener.Addr()))
-	}
 	life.add("metrics listener", closeListener(metricsListener))
 	metricsSrv := newMetricsServer(metrics)
 	life.addHTTPServer("metrics", metricsSrv)
@@ -197,7 +193,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		apiListener.Addr())
 	log.Printf("global peer-data limits, shared by all peer connections: download %d bytes/sec (master and swarm peers), upload %d bytes/sec (piece data sent to masters); tracker and DHT traffic is not limited",
 		cfg.GlobalDownloadBytesPerSec, cfg.GlobalUploadBytesPerSec)
-	log.Printf("metrics listening on %s (GET /metrics; loopback only)", metricsListener.Addr())
+	log.Printf("metrics listening on %s (GET /metrics)", metricsListener.Addr())
 
 	return &app{
 		cfg:             cfg,

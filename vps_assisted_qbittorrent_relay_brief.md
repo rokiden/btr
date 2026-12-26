@@ -24,7 +24,7 @@ The home controller must wait for successful registration before asking qBittorr
 
 ## Metrics
 
-Expose Prometheus metrics at `/metrics` on localhost for local scraping, using anacrolix's expvar metrics through a Prometheus collector. Add relay-specific metrics for buffer usage, master piece demand, leases, and per-class traffic.
+Expose Prometheus metrics at `/metrics` using anacrolix's expvar metrics through a Prometheus collector. The `-metrics-listen IP:port` endpoint is configurable and defaults to `127.0.0.1:9100`; container deployments may bind a container interface or wildcard address and must restrict reachability through a private container network, host port publication, and/or firewall. Add relay-specific metrics for buffer usage, master piece demand, leases, and per-class traffic.
 
 ## anacrolix/torrent integration
 
