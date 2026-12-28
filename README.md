@@ -10,7 +10,7 @@ Peers whose source IP is in `-allow` are masters: they receive piece availabilit
 - Go 1.26.12 or newer (for source builds)
 - An existing, dedicated, writable `-data-dir`; startup removes all of its contents
 
-The build uses the `anacrolix/torrent` fork pinned in `go.mod` (`github.com/rokiden/anacrolix-torrent`, branch `feat/per-class-seeding`, commit `792ec9ae15dd5aea4946fc4ed32831f64fb0da22`) for per-class peer seeding controls. No sibling checkout is required.
+The build uses the `anacrolix/torrent` fork pinned in `go.mod` (`github.com/rokiden/anacrolix-torrent`, branch `feat/per-class-seeding`) for per-class peer seeding controls. No sibling checkout is required.
 
 ## Build and run
 

@@ -11,7 +11,7 @@ require (
 )
 
 // Fork branch feat/per-class-seeding adds per-class peer controls.
-replace github.com/anacrolix/torrent => github.com/rokiden/anacrolix-torrent v0.0.0-20261223212036-792ec9ae15dd
+replace github.com/anacrolix/torrent => github.com/rokiden/anacrolix-torrent v0.0.0-20261228151140-f06c875c81a4
 
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.16.0 // indirect

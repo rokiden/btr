@@ -10,13 +10,7 @@ The custom TCP listener reads the standard 68-byte plaintext handshake and, for 
 
 ## Development setup
 
-`go.mod` builds against the fork of `anacrolix/torrent` that provides the per-class peer APIs (`PeerClassRule`, `PeerClassPolicy`, `PeerConn.PeerClass`). Use Go 1.26.12 or newer. The fork is pinned by commit `792ec9ae15dd5aea4946fc4ed32831f64fb0da22` from `https://github.com/rokiden/anacrolix-torrent` (branch `feat/per-class-seeding`):
-
-```text
-replace github.com/anacrolix/torrent => github.com/rokiden/anacrolix-torrent v0.0.0-20261223212036-792ec9ae15dd
-```
-
-The `require` line keeps the upstream version `v1.66.2` as the fork's base version; the replace directive ignores it for building. From the repository root, run the checks:
+`go.mod` builds against the fork of `anacrolix/torrent` that provides the per-class peer APIs (`PeerClassRule`, `PeerClassPolicy`, `PeerConn.PeerClass`). Use Go 1.26.12 or newer. The fork is `https://github.com/rokiden/anacrolix-torrent` on branch `feat/per-class-seeding`, pinned by the `replace` directive in `go.mod` (see `go.mod` for the current revision). The `require` line keeps the upstream version `v1.66.2` as the fork's base version; the replace directive ignores it for building. From the repository root, run the checks:
 
 ```sh
 go test ./...
