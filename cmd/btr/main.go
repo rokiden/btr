@@ -208,7 +208,7 @@ func main() {
 		os.Exit(2) // the flag package has already printed the error and usage
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "btr-go-peer: invalid configuration: %v\n", err)
+		fmt.Fprintf(os.Stderr, "btr: invalid configuration: %v\n", err)
 		os.Exit(2)
 	}
 

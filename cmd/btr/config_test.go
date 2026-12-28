@@ -13,7 +13,7 @@ import (
 )
 
 // testDataDir is an absolute data directory used by config-only tests; it is never created.
-const testDataDir = "/var/cache/btr-go-peer"
+const testDataDir = "/var/cache/btr"
 
 // requiredArgs supplies the explicit listen addresses and data directory that have no default.
 var requiredArgs = []string{"-listen", "127.0.0.1:6881", "-api-listen", "127.0.0.1:51414", "-data-dir", testDataDir}

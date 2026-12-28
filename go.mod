@@ -1,4 +1,4 @@
-module example.com/btr/go-peer-prototype
+module github.com/rokiden/btr
 
 go 1.26.12
 
@@ -10,8 +10,8 @@ require (
 	golang.org/x/time v0.14.0
 )
 
-// Local fork 792ec9ae15dd5aea4946fc4ed32831f64fb0da22 with per-class peer controls.
-replace github.com/anacrolix/torrent => ../../anacrolix-torrent
+// Fork branch feat/per-class-seeding adds per-class peer controls.
+replace github.com/anacrolix/torrent => github.com/rokiden/anacrolix-torrent v0.0.0-20261223212036-792ec9ae15dd
 
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.16.0 // indirect

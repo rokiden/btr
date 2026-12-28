@@ -1,4 +1,4 @@
-# VPS-Assisted qBittorrent Relay
+# btr
 
 A Go VPS-side relay that helps a home qBittorrent client obtain missing torrent pieces. The home controller registers each torrent, its tracker tiers, and an expiring lease through the control API **before** asking qBittorrent to connect. Incoming BitTorrent handshakes never create sessions.
 
@@ -10,24 +10,22 @@ The custom TCP listener reads the standard 68-byte plaintext handshake and, for 
 
 ## Development setup
 
-`go.mod` builds against the local fork of `anacrolix/torrent` that provides the per-class peer APIs (`PeerClassRule`, `PeerClassPolicy`, `PeerConn.PeerClass`). Use Go 1.26.12 or newer and the fork revision `792ec9ae15dd5aea4946fc4ed32831f64fb0da22` (`v1.66.2-9-g792ec9ae`). The module's local replacement is:
+`go.mod` builds against the fork of `anacrolix/torrent` that provides the per-class peer APIs (`PeerClassRule`, `PeerClassPolicy`, `PeerConn.PeerClass`). Use Go 1.26.12 or newer. The fork is pinned by commit `792ec9ae15dd5aea4946fc4ed32831f64fb0da22` from `https://github.com/rokiden/anacrolix-torrent` (branch `feat/per-class-seeding`):
 
 ```text
-replace github.com/anacrolix/torrent => ../../anacrolix-torrent
+replace github.com/anacrolix/torrent => github.com/rokiden/anacrolix-torrent v0.0.0-20261223212036-792ec9ae15dd
 ```
 
-The path is relative to `go/`, so the fork checkout must be a sibling of the repository directory at `../anacrolix-torrent`. From the repository root, verify the expected fork revision and run the checks:
+The `require` line keeps the upstream version `v1.66.2` as the fork's base version; the replace directive ignores it for building. From the repository root, run the checks:
 
 ```sh
-test "$(git -C ../anacrolix-torrent rev-parse HEAD)" = "792ec9ae15dd5aea4946fc4ed32831f64fb0da22" && \
-  (cd go && go test ./... && go vet ./...)
+go test ./...
+go vet ./...
 ```
-
-The `require` line keeps the upstream version `v1.66.2` as the fork's base version; the replace directive ignores it for building.
 
 ## Run
 
-From `go/`, `./run.sh -h` (or `go run . -h`) prints the flag usage and exits 0. To build a standalone binary, run `go build -o /tmp/btr-go-peer .`.
+From the repository root, `go run ./cmd/btr -h` prints the flag usage and exits 0. To build a standalone binary, run `go build -o /tmp/btr ./cmd/btr`.
 
 Configuration flags:
 
@@ -59,18 +57,16 @@ The directory `flock` coordinates only cooperating relay instances. Cleanup stay
 Provision the existing dedicated data directory once; it must be writable by the relay user. For example:
 
 ```sh
-install -d -m 0700 /var/lib/btr-go-peer
+install -d -m 0700 /var/lib/btr
 ```
 
 For the current host-network test, the host has `10.89.0.1` on the same network as qBittorrent (`10.89.0.209`). Bind only that interface and allow qBittorrent's source IP:
 
 ```sh
-./run.sh -listen 10.89.0.1:51413 -api-listen 10.89.0.1:51414 -data-dir /var/lib/btr-go-peer -allow 10.89.0.209/32 -debug -wire-debug
+./btr -listen 10.89.0.1:51413 -api-listen 10.89.0.1:51414 -data-dir /var/lib/btr -allow 10.89.0.209/32 -debug -wire-debug
 ```
 
-`run.sh` builds the relay into a temporary build-artifact directory under `BTR_TMP_ROOT` (default `/tmp`) and removes that build directory on exit. `BTR_TMP_ROOT` is only for the compiled binary's temporary build artifacts; it never selects relay storage, which is chosen solely by the required `-data-dir` flag. `run.sh` forwards SIGINT, SIGTERM, and SIGHUP to the relay for a clean shutdown, unless the signal was already ignored when `run.sh` started: bash cannot trap an inherited ignored signal, such as SIGINT for a background job started by a non-interactive shell or SIGHUP under `nohup`. Send SIGTERM to stop `run.sh` reliably.
-
-On SIGINT, SIGTERM, or SIGHUP, the relay shuts down the metrics and control API HTTP servers, drops registered sessions (closing peer connections and storage handles; unpinned buffered pieces return to the pool immediately and pinned pieces are released when their readers close), closes the torrent client, handshake listener, and remaining listeners, closes the piece buffer and releases the data directory lock while retaining `cache.bin`, the completion DB, and the data directory itself. `run.sh` removes only its temporary build directory when the child exits. An in-flight reader remains valid through its open descriptor until it closes, even if a later startup has already unlinked the file. There is no `DELETE` API: to end one session without stopping the process, stop renewing its lease and let it expire.
+On SIGINT, SIGTERM, or SIGHUP, the relay shuts down the metrics and control API HTTP servers, drops registered sessions (closing peer connections and storage handles; unpinned buffered pieces return to the pool immediately and pinned pieces are released when their readers close), closes the torrent client, handshake listener, and remaining listeners, closes the piece buffer and releases the data directory lock while retaining `cache.bin`, the completion DB, and the data directory itself. An in-flight reader remains valid through its open descriptor until it closes, even if a later startup has already unlinked the file. There is no `DELETE` API: to end one session without stopping the process, stop renewing its lease and let it expire.
 
 **Peer-data rate limits.** `-global-download-bytes-per-sec` (default 25 MiB/s) caps the peer-wire bytes read from every peer connection, master and swarm alike. `-global-upload-bytes-per-sec` (default 50 MiB/s) caps piece data sent to peers, which in practice means masters, since swarm peers receive no piece data. Each is one limiter shared by all connections, not a per-class limit. Values are bytes per second and must be positive. Tracker and DHT traffic is not charged to either limit. The download burst is one second of rate, with a 1 MiB minimum, so a cold start can exceed the rate by up to one burst. The upload burst is the largest peer request the library accepts (1 MiB by default), so every accepted request fits in one reservation.
 
@@ -96,6 +92,30 @@ The library's own limit is 128 pending handshakes and 8 per IP. For incoming TCP
 - **BitTorrent port (`-listen`):** do not restrict it to the master. Allow both TCP and UDP on this port: TCP carries incoming peer wire and UDP is the shared uTP/DHT socket on the same address and port. The brief requires public peer sources, so the port accepts public TCP and uTP peers and the relay announces registered sessions to configured trackers, DHT, and PEX. A public peer can connect manually to a registered hash, so the port's reachability is not a discovery control. Public peers remain download sources only: the peer class policy never advertises availability or uploads piece data to them.
 - **Peer classes are the access control for BitTorrent.** `-allow` marks masters, which may receive piece availability and piece uploads. Every other peer is swarm (or unknown) and receives neither, whatever its source. The class policy does not restrict downloads from public sources.
 - **Firewall rules** protect unrelated services on the host and limit exposure. They do not separate masters from swarm peers on the BitTorrent port.
+
+## Container
+
+Build from the repository root:
+
+```sh
+podman build -t localhost/btr .
+# or: docker build -t btr .
+```
+
+Run with host networking, the public TCP/UDP BitTorrent port, the WireGuard API address, and `./data` mounted at `/data`:
+
+```sh
+mkdir -p ./data
+docker run -d --name btr --restart unless-stopped --network host \
+  -v "$(pwd)/data:/data" btr \
+  -listen 0.0.0.0:51413 \
+  -api-listen 10.20.0.1:51414 \
+  -data-dir /data \
+  -allow 10.20.0.2/32 \
+  -metrics-listen 127.0.0.1:9100
+```
+
+The image is `scratch` with the static `btr` binary, CA certificates for HTTPS trackers, and a `/data` volume. All runtime settings are passed as flags to the image. The mounted data directory must exist and is dedicated because startup removes all of its contents. Host networking is the simplest way to bind the VPS WireGuard address directly; with bridge networking, publish the BitTorrent TCP/UDP ports and choose an `-api-listen` address reachable through the container network. Run the container with your chosen non-root UID/GID and make the mounted data directory writable by that user.
 
 ## Control API
 
@@ -210,7 +230,7 @@ Metric labels are bounded to the fixed `class` and `direction` values above; pee
 
 Connection lifecycle, peer IDs, reserved bits, extension-handshake capabilities, registration, and close events are logged by default. With `-wire-debug`, BITFIELD messages log the decoded wire bits: their count, set-bit count, set ranges, and bitmap hex. The piece count is not logged, because a callback cannot read it, and bits past the piece count are spare. Other peer-wire messages log their type and sizes without payload contents. `-debug` enables anacrolix's internal debug output, which may include torrent names or metadata-derived text.
 
-Run checks from this directory (`go/`):
+Run checks from the repository root:
 
 ```sh
 go test ./...

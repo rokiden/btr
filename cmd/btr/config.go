@@ -80,7 +80,7 @@ func ParseConfig(args []string, output io.Writer) (Config, error) {
 	cfg := DefaultConfig()
 	allow := defaultMasterAllowlist
 
-	fs := flag.NewFlagSet("btr-go-peer", flag.ContinueOnError)
+	fs := flag.NewFlagSet("btr", flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.StringVar(&cfg.BitTorrentListenAddr, "listen", cfg.BitTorrentListenAddr, "required: BitTorrent TCP listen address as IP:port (IP literal; 0.0.0.0:port for all IPv4 interfaces)")
 	fs.StringVar(&cfg.ControlAPIListenAddr, "api-listen", cfg.ControlAPIListenAddr, "required: control API address as IP:port; must be a specific WireGuard interface address")
