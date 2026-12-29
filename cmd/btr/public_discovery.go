@@ -65,10 +65,10 @@ func udpListenHosts(ip net.IP) (v4, v6 string) {
 }
 
 // newRelayClient creates the torrent client and installs the TCP dialers needed for
-// outgoing peer connections. Incoming TCP connections use knownHashListener instead of
+// outgoing peer connections. Incoming TCP connections use admissionListener instead of
 // the library's TCP listener, so the client disables its built-in TCP socket. The TCP
 // dialers restore outgoing TCP connectivity while keeping all incoming TCP handshakes
-// behind the registration gate. uTP is handled by the client's shared UDP/DHT socket.
+// behind the source-class admission pools. uTP is handled by the client's shared UDP/DHT socket.
 func newRelayClient(cfg *torrent.ClientConfig) (*torrent.Client, error) {
 	client, err := torrent.NewClient(cfg)
 	if err != nil {

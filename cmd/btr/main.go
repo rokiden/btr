@@ -131,7 +131,7 @@ func parseCIDRs(value string) ([]*net.IPNet, error) {
 //
 // TCP, uTP, trackers, DHT, and PEX are enabled so registered sessions can discover public sources
 // and obtain metadata. The library's built-in TCP listener stays disabled because incoming TCP
-// handshakes must pass through knownHashListener; newRelayClient adds TCP dialers for outgoing
+// handshakes must pass through admissionListener; newRelayClient adds TCP dialers for outgoing
 // connections. uTP and DHT share the client's UDP socket, configured by configureClientListen.
 //
 // The global peer-data limiters are not set here; startApp applies them with wireGlobalRateLimits.
@@ -140,7 +140,7 @@ func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebu
 	cfg.DataDir = dataDir
 	cfg.AcceptPeerConnections = true
 	cfg.AlwaysWantConns = true
-	// Incoming TCP is handled by knownHashListener, not the library's TCP listener.
+	// Incoming TCP is handled by admissionListener, not the library's TCP listener.
 	cfg.DisableTCP = true
 	cfg.DisableUTP = false
 	cfg.NoDHT = false
@@ -151,7 +151,10 @@ func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebu
 	cfg.DisableWebseeds = true
 	cfg.DisableWebtorrent = true
 	cfg.DisablePEX = false
-	cfg.DisableAcceptRateLimiting = false
+	// The admission listener already bounds pending handshakes by source class. Leave the library's
+	// /24-wide accept limiter disabled: one aborted or unregistered handshake would otherwise reject
+	// every incoming connection from that /24, including a master, for 15 minutes.
+	cfg.DisableAcceptRateLimiting = true
 	cfg.ListenPort = 0
 	cfg.PeerClassRules = peerClassRules(masters)
 	cfg.PeerClassPolicies = peerClassPolicies()

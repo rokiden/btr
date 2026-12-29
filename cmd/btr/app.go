@@ -17,10 +17,10 @@ import (
 // app owns the process resources. Its lifecycle closes them in reverse acquisition order: the metrics
 // server and listener, the control API server and listener, the torrent registry (dropping every session),
 // the demand scheduler, the master availability tracker, the peer traffic sampler, the torrent client
-// (which marks itself closed, so anacrolix's accept loop stops once Accept fails), the handshake listener
+// (which marks itself closed, so anacrolix's accept loop stops once Accept fails), the admission listener
 // (closing its pending sockets and its raw socket), the piece buffer, the BitTorrent listener, and then the
 // data directory lock. The data directory and its retained files remain in place. The client does not close
-// listeners passed to AddListener, so the handshake listener is closed explicitly, after the client.
+// listeners passed to AddListener, so the admission listener is closed explicitly, after the client.
 type app struct {
 	cfg         Config
 	dataDir     string
@@ -28,7 +28,7 @@ type app struct {
 	buffer      *pieceBuffer
 	registry    *torrentRegistry
 	listener    net.Listener
-	incoming    *knownHashListener
+	incoming    *admissionListener
 	apiListener net.Listener
 	apiErr      <-chan error
 	lifecycle   *lifecycle
@@ -102,7 +102,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	if err != nil {
 		return fail(fmt.Errorf("listen on %s: %w", cfg.BitTorrentListenAddr, err))
 	}
-	// The handshake listener closes this socket too, so this closer tolerates an already-closed listener.
+	// The admission listener closes this socket too, so this closer tolerates an already-closed listener.
 	life.add("bittorrent listener", closeListener(listener))
 
 	buffer, err := newPieceBuffer(cfg.MaxBufferBytes, dataDir)
@@ -118,11 +118,10 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 		return fail(fmt.Errorf("create handshake slots: %w", err))
 	}
 
-	// The handshake listener needs the registry, which needs the client, so its closer is registered now and
-	// refers to the listener once it exists. It is registered before the client so that it closes after the
-	// client and the registry.
-	var incoming *knownHashListener
-	life.add("handshake listener", func() error {
+	// The admission listener needs the client, so its closer is registered now and refers to the listener
+	// once it exists. It is registered before the client so that it closes after the client and the registry.
+	var incoming *admissionListener
+	life.add("admission listener", func() error {
 		if incoming == nil {
 			return nil
 		}
@@ -136,7 +135,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	if err := configureClientListen(clientCfg, cfg.BitTorrentListenAddr); err != nil {
 		return fail(fmt.Errorf("configure torrent client listen address: %w", err))
 	}
-	// The library's handshake deadline matches the inspection deadline, and its pending slot ends before the hold.
+	// The library's handshake deadline sets when an unfinished handshake ends; the slot hold outlasts it.
 	clientCfg.HandshakesTimeout = cfg.HandshakeTimeout
 	downloadLimiter, uploadLimiter, err := wireGlobalRateLimits(clientCfg, cfg.GlobalDownloadBytesPerSec, cfg.GlobalUploadBytesPerSec)
 	if err != nil {
@@ -174,10 +173,7 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	registry.setScheduler(scheduler)
 	life.add("torrent registry", registry.Close)
 
-	incoming, err = newKnownHashListener(listener, registry, slots, cfg.MasterAllowlist, cfg.HandshakeTimeout)
-	if err != nil {
-		return fail(fmt.Errorf("create handshake listener: %w", err))
-	}
+	incoming = newAdmissionListener(listener, slots, cfg.MasterAllowlist)
 
 	// The API listener is opened after the registry, so it closes before the registry. The HTTP server
 	// closes its listener on shutdown; the listener closer tolerates that.
@@ -215,9 +211,9 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 
 	client.AddListener(incoming)
 
-	log.Printf("listening on %s; handshakes are accepted from any source only for registered hashes; TCP/uTP connectivity and public-source discovery are enabled; demand-driven piece downloads are gated by connected masters and the bounded buffer",
+	log.Printf("listening on %s; incoming handshakes never create sessions and unregistered hashes are rejected by the torrent client; TCP/uTP connectivity and public-source discovery are enabled; demand-driven piece downloads are gated by connected masters and the bounded buffer",
 		listener.Addr())
-	log.Printf("plaintext peer handshakes are inspected and replayed into anacrolix; known-hash MSE connections are delegated to it")
+	log.Printf("incoming TCP sockets are admitted by source class and handed to anacrolix, which rejects unregistered hashes")
 	log.Printf("master peers (availability and uploads): %s; all other peers are swarm (no availability, no uploads); disk-backed piece buffer: %d bytes at %s (retained until next startup cleanup); max torrents: %d",
 		cfg.masterAllowlistString(), buffer.Stats().CapacityBytes, buffer.path, cfg.MaxActiveTorrents)
 	log.Printf("control api listening on %s (PUT /torrents/<hash>); each request supplies its lease",
@@ -285,8 +281,8 @@ func (a *app) wait(ctx context.Context) error {
 		return errors.Join(append([]error{fmt.Errorf("control api: %w", err)}, a.Close()...)...)
 	case <-a.incoming.Failed():
 		err := a.incoming.FailErr()
-		log.Printf("handshake listener failed: %v; closing resources", err)
-		return errors.Join(append([]error{fmt.Errorf("handshake listener: %w", err)}, a.Close()...)...)
+		log.Printf("admission listener failed: %v; closing resources", err)
+		return errors.Join(append([]error{fmt.Errorf("admission listener: %w", err)}, a.Close()...)...)
 	case err := <-a.metricsErr:
 		log.Printf("metrics server failed: %v; closing resources", err)
 		return errors.Join(append([]error{fmt.Errorf("metrics: %w", err)}, a.Close()...)...)

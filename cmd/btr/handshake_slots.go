@@ -30,9 +30,8 @@ const handshakeHoldMargin = time.Second
 //   - the connection handed to anacrolix is closed;
 //   - the hold expires, which also closes the socket.
 //
-// A socket that the listener rejects releases its slot before it is closed. A socket handed to anacrolix keeps
-// its slot through that handoff. The hold bounds how long a pre-handshake socket can keep a slot, even when the
-// library never completes or closes it.
+// A socket handed to anacrolix keeps its slot through that handoff. The hold bounds how long a pre-handshake
+// socket can keep a slot, even when the library never completes or closes it.
 //
 // The hold timers use a leaseClock, so tests can run them deterministically. Every timer is stopped when its
 // slot is released.

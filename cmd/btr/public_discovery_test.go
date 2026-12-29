@@ -228,9 +228,9 @@ func TestProductionClientConfigEnablesPublicDiscovery(t *testing.T) {
 	if !cfg.DialForPeerConns {
 		t.Fatal("built-in dialing is disabled")
 	}
-	// TCP listening must stay behind knownHashListener; outgoing TCP is added as explicit dialers.
+	// TCP listening must stay behind admissionListener; outgoing TCP is added as explicit dialers.
 	if !cfg.DisableTCP {
-		t.Fatal("library TCP listener is enabled; incoming TCP must use knownHashListener")
+		t.Fatal("library TCP listener is enabled; incoming TCP must use admissionListener")
 	}
 
 	// configureClientListen binds uTP/DHT UDP on the configured BitTorrent address and port.

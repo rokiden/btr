@@ -28,14 +28,14 @@ type gateOptions struct {
 	noConsumer bool
 }
 
-// gate is the production handshake gate built with test options: the slots, a client whose CompletedHandshake
-// releases them, a registry, and the listener. It registers no hash.
+// gate is the production admission listener built with test options: the slots, a client whose
+// CompletedHandshake releases them, a registry, and the listener. It registers no hash.
 type gate struct {
 	addr     *net.TCPAddr
 	client   *torrent.Client
 	registry *torrentRegistry
 	slots    *handshakeSlots
-	listener *knownHashListener
+	listener *admissionListener
 }
 
 // newGate builds a gate and registers its cleanup. Cleanup runs the production shutdown order: registry, client,
@@ -87,10 +87,7 @@ func newGate(t *testing.T, o gateOptions) *gate {
 		t.Fatal(err)
 	}
 	registry := newTorrentRegistry(client, buffer, 4)
-	listener, err := newKnownHashListener(raw, registry, slots, testMasters(t), o.timeout)
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := newAdmissionListener(raw, slots, testMasters(t))
 	if !o.noConsumer {
 		client.AddListener(listener)
 	}
@@ -160,16 +157,6 @@ func requireStillOpen(t *testing.T, conn net.Conn, d time.Duration, what string)
 	}
 }
 
-// plaintextHandshake returns a 68-byte BitTorrent handshake for infoHash with the protocol name intact.
-func plaintextHandshake(infoHash [20]byte) []byte {
-	hs := make([]byte, handshakeLen)
-	hs[0] = protocolLen
-	copy(hs[1:1+protocolLen], protocolName)
-	copy(hs[infoHashStart:infoHashEnd], infoHash[:])
-	copy(hs[peerIDStart:peerIDEnd], "-BTRTEST-00000000002")
-	return hs
-}
-
 // receiveWithin runs f in its own goroutine and fails if it does not return within d.
 func receiveWithin[T any](t *testing.T, d time.Duration, what string, f func() T) T {
 	t.Helper()
@@ -230,11 +217,10 @@ func TestExcessMasterSocketsAreClosed(t *testing.T) {
 	}
 }
 
-// TestCloseCompletesPromptlyWithLongDeadlines checks that Close does not wait for inspection deadlines. The
-// deadline is 5 s, and pending sockets are silent, partial 0x13, and master. Close returns in under a second,
-// closes every pending socket, releases both pools, and makes Accept fail.
+// TestCloseCompletesPromptlyWithLongDeadlines checks that Close does not wait for pending sockets, closes every
+// queued socket, releases both pools, and makes Accept fail.
 func TestCloseCompletesPromptlyWithLongDeadlines(t *testing.T) {
-	g := newGate(t, gateOptions{timeout: 5 * time.Second, masterSlots: 1, swarmSlots: 2})
+	g := newGate(t, gateOptions{timeout: 5 * time.Second, masterSlots: 1, swarmSlots: 2, noConsumer: true})
 	silent := dialFrom(t, g.addr, testPublicIP)
 	partial := dialFrom(t, g.addr, testPublicIP)
 	if _, err := partial.Write(append([]byte{protocolLen}, protocolName[:10]...)); err != nil {
@@ -256,7 +242,7 @@ func TestCloseCompletesPromptlyWithLongDeadlines(t *testing.T) {
 	for _, c := range []struct {
 		conn net.Conn
 		what string
-	}{{silent, "silent public socket"}, {partial, "partial 0x13 socket"}, {master, "master socket"}} {
+	}{{silent, "silent public socket"}, {partial, "partial public socket"}, {master, "master socket"}} {
 		requireClosedByPeer(t, c.conn, time.Second, c.what+" after Close")
 	}
 	if masterUse, swarmUse := g.slots.counts(); masterUse != 0 || swarmUse != 0 {
@@ -270,8 +256,8 @@ func TestCloseCompletesPromptlyWithLongDeadlines(t *testing.T) {
 	}
 }
 
-// TestHandedOffSocketHoldsSlotUntilCallbackOrHold checks slot lifetime on the fake clock. A handed-off socket
-// keeps its slot until the hold expires, which then also closes the socket. A socket whose handshake completes
+// TestHandedOffSocketHoldsSlotUntilCallbackOrHold checks slot lifetime on the fake clock. An admitted socket
+// keeps its slot until the hold expires, which then closes the socket. A socket whose handshake completes
 // releases its slot at once and stays open.
 func TestHandedOffSocketHoldsSlotUntilCallbackOrHold(t *testing.T) {
 	clock := newFakeClock()
@@ -279,10 +265,7 @@ func TestHandedOffSocketHoldsSlotUntilCallbackOrHold(t *testing.T) {
 	g := newGate(t, gateOptions{clock: clock, hold: hold, noConsumer: true})
 
 	expires := dialFrom(t, g.addr, testPublicIP)
-	if _, err := expires.Write([]byte{0x00}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "first socket handed off", func() bool { return g.slots.handedOffCount() == 1 })
+	waitFor(t, "first socket admitted", func() bool { return g.slots.handedOffCount() == 1 })
 	clock.Advance(hold - time.Millisecond)
 	if _, swarm := g.slots.counts(); swarm != 1 {
 		t.Fatalf("slot released %s early: swarm pool holds %d", time.Millisecond, swarm)
@@ -294,10 +277,7 @@ func TestHandedOffSocketHoldsSlotUntilCallbackOrHold(t *testing.T) {
 	requireClosedByPeer(t, expires, time.Second, "socket whose hold expired")
 
 	completes := dialFrom(t, g.addr, testPublicIP)
-	if _, err := completes.Write([]byte{0x00}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "second socket handed off", func() bool { return g.slots.handedOffCount() == 1 })
+	waitFor(t, "second socket admitted", func() bool { return g.slots.handedOffCount() == 1 })
 	g.slots.completed(completes.LocalAddr().String())
 	if _, swarm := g.slots.counts(); swarm != 0 {
 		t.Fatalf("handshake callback left %d swarm slots held", swarm)
@@ -306,58 +286,9 @@ func TestHandedOffSocketHoldsSlotUntilCallbackOrHold(t *testing.T) {
 	requireStillOpen(t, completes, 100*time.Millisecond, "socket whose handshake completed")
 }
 
-// TestRejectedPlaintextReleasesSlotBeforeClose checks that an unregistered complete plaintext handshake frees its
-// slot before the socket closes, so a peer that sees the close also sees the slot free.
-func TestRejectedPlaintextReleasesSlotBeforeClose(t *testing.T) {
-	g := newGate(t, gateOptions{noConsumer: true})
-	g.registerTestHash(t)
-	unknown := testInfoHash(0x88)
-
-	peer := dialFrom(t, g.addr, testPublicIP)
-	if _, err := peer.Write(plaintextHandshake(unknown)); err != nil {
-		t.Fatal(err)
-	}
-	requireClosedByPeer(t, peer, time.Second, "unregistered handshake")
-	if _, swarm := g.slots.counts(); swarm != 0 {
-		t.Fatalf("rejected handshake left %d swarm slots held", swarm)
-	}
-	if _, ok := g.client.Torrent(unknown); ok {
-		t.Fatal("unregistered handshake created a torrent")
-	}
-}
-
-// TestIncompleteCandidateExpires checks the inspection deadline. A silent socket is closed at the deadline and
-// frees its slot first. A 0x13 candidate that is still partial at the deadline is handed to anacrolix, and it
-// keeps its slot until the hold expires, which then closes it.
-func TestIncompleteCandidateExpires(t *testing.T) {
-	clock := newFakeClock()
-	const hold = 300 * time.Millisecond
-	g := newGate(t, gateOptions{timeout: 200 * time.Millisecond, clock: clock, hold: hold, noConsumer: true})
-
-	partial := dialFrom(t, g.addr, testPublicIP)
-	if _, err := partial.Write(append([]byte{protocolLen}, protocolName[:10]...)); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "partial candidate handed off at the deadline", func() bool {
-		return g.slots.handedOffCount() == 1
-	})
-
-	silent := dialFrom(t, g.addr, testPublicIP)
-	requireClosedByPeer(t, silent, 2*time.Second, "silent socket at the deadline")
-	if _, swarm := g.slots.counts(); swarm != 1 {
-		t.Fatalf("after the silent socket closed, swarm pool holds %d, want only the partial candidate", swarm)
-	}
-
-	clock.Advance(hold)
-	if _, swarm := g.slots.counts(); swarm != 0 {
-		t.Fatalf("partial candidate's hold expired but swarm pool holds %d", swarm)
-	}
-	requireClosedByPeer(t, partial, time.Second, "partial candidate after its hold")
-}
-
-// TestReplayCloseReleasesSlot checks the other release path. Accept returns the handed-off socket without
-// releasing its slot, and closing that connection releases it.
-func TestReplayCloseReleasesSlot(t *testing.T) {
+// TestClosingHandedOffSocketReleasesSlot checks the other release path. Accept returns the socket without
+// releasing its slot, and closing that connection releases it. Accepted bytes pass through unchanged.
+func TestClosingHandedOffSocketReleasesSlot(t *testing.T) {
 	g := newGate(t, gateOptions{noConsumer: true})
 	peer := dialFrom(t, g.addr, testPublicIP)
 	if _, err := peer.Write([]byte{0x00}); err != nil {
@@ -379,7 +310,7 @@ func TestReplayCloseReleasesSlot(t *testing.T) {
 	}
 	buf := make([]byte, 1)
 	if _, err := conn.Read(buf); err != nil || buf[0] != 0x00 {
-		t.Fatalf("replayed byte = %x (err %v), want 00", buf, err)
+		t.Fatalf("forwarded byte = %x (err %v), want 00", buf, err)
 	}
 	conn.Close()
 	if _, swarm := g.slots.counts(); swarm != 0 {
@@ -401,11 +332,11 @@ func TestRegisteredMasterHandshakeReleasesSlotByCallback(t *testing.T) {
 	requireStillOpen(t, master.conn, 100*time.Millisecond, "master connection after its handshake")
 }
 
-// TestNonPlaintextFloodFromSpreadSourcesIsBounded is the regression for a flood of short non-plaintext
-// connections. Each source sends one non-0x13 byte and then nothing, so anacrolix would wait for a handshake.
-// The 140 sources are distinct loopback addresses. The swarm pool admits 16 of them, and the rest are closed at
-// once. A registered master still connects, so the library's 128-pending limit is never reached.
-func TestNonPlaintextFloodFromSpreadSourcesIsBounded(t *testing.T) {
+// TestSwarmFloodFromSpreadSourcesIsBounded is the regression for a flood of short silent connections. Each
+// source sends one byte and then nothing, so anacrolix would wait for a handshake. The 140 sources are distinct
+// loopback addresses. The swarm pool admits 16 of them, and the rest are closed at once. A registered master
+// still connects, so the library's 128-pending limit is never reached.
+func TestSwarmFloodFromSpreadSourcesIsBounded(t *testing.T) {
 	g := newGate(t, gateOptions{})
 	hash := g.registerTestHash(t)
 	const sources = 140
@@ -446,9 +377,9 @@ func TestNonPlaintextFloodFromSpreadSourcesIsBounded(t *testing.T) {
 	master.awaitHandshakeWithin(time.Second)
 }
 
-// TestPlaintextLookingPrefixIsHandedToClient checks a 0x13 start whose protocol name does not match. Such a
-// candidate can be MSE, so it is handed to anacrolix with its bytes intact, and no torrent is created for it.
-func TestPlaintextLookingPrefixIsHandedToClient(t *testing.T) {
+// TestAcceptedBytesPassThroughUnchanged checks that the listener forwards the socket without reading or
+// rewriting any handshake bytes, and that an arbitrary non-handshake byte sequence creates no torrent.
+func TestAcceptedBytesPassThroughUnchanged(t *testing.T) {
 	g := newGate(t, gateOptions{noConsumer: true})
 	g.registerTestHash(t)
 	candidate := make([]byte, handshakeLen)

@@ -113,7 +113,7 @@ func TestStartAppCloseReleasesAllResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startApp: %v", err)
 	}
-	if got, want := closerNames(a.lifecycle), []string{"data dir lock", "bittorrent listener", "piece buffer", "handshake listener", "torrent client", "peer traffic metrics", "master availability", "demand scheduler", "torrent registry", "control api listener", "control api", "metrics listener", "metrics"}; !reflect.DeepEqual(got, want) {
+	if got, want := closerNames(a.lifecycle), []string{"data dir lock", "bittorrent listener", "piece buffer", "admission listener", "torrent client", "peer traffic metrics", "master availability", "demand scheduler", "torrent registry", "control api listener", "control api", "metrics listener", "metrics"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("registered resources = %v, want acquisition order %v", got, want)
 	}
 	if got, want := a.dataDir, root; got != want {
@@ -297,11 +297,11 @@ func TestHandshakeListenerFailureStopsApp(t *testing.T) {
 	go func() { errCh <- a.wait(context.Background()) }()
 	select {
 	case err := <-errCh:
-		if err == nil || !strings.Contains(err.Error(), "handshake listener") {
-			t.Fatalf("wait() = %v, want handshake listener failure", err)
+		if err == nil || !strings.Contains(err.Error(), "admission listener") {
+			t.Fatalf("wait() = %v, want admission listener failure", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("wait did not return after handshake listener failure")
+		t.Fatal("wait did not return after admission listener failure")
 	}
 	requireNotListening(t, cfg.BitTorrentListenAddr)
 	requireNotListening(t, cfg.ControlAPIListenAddr)

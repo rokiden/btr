@@ -35,7 +35,7 @@ Configuration flags:
 | `-metrics-listen` | `127.0.0.1:9100` | Prometheus metrics bind address |
 | `-allow` | `127.0.0.1/32,::1/128` | Comma-separated master CIDRs (also control API allowlist) |
 | `-max-torrents` | `8` | Maximum active torrent sessions |
-| `-handshake-timeout` | `5s` | Incoming handshake inspection deadline |
+| `-handshake-timeout` | `5s` | Library handshake timeout; slot hold is this plus 1 second |
 | `-max-buffer-bytes` | `268435456` | Hard cap on disk-backed piece buffer |
 | `-global-download-bytes-per-sec` | `26214400` | Global peer download limit |
 | `-global-upload-bytes-per-sec` | `52428800` | Global master upload limit |

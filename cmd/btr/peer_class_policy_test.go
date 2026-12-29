@@ -97,7 +97,7 @@ func writePiece(t *testing.T, impl storage.TorrentImpl, m *memTorrent, i int) {
 	}
 }
 
-// relayFixture is the production client configuration behind the production knownHashListener, on
+// relayFixture is the production client configuration behind the production admissionListener, on
 // loopback. The session holds the first have pieces in the in-memory buffer. It never downloads.
 type relayFixture struct {
 	t        *testing.T
@@ -367,18 +367,6 @@ func (p *rawPeer) awaitHandshakeWithin(d time.Duration) {
 	}
 }
 
-// awaitClosed fails unless the relay closes the connection without answering the handshake.
-func (p *rawPeer) awaitClosed() {
-	p.t.Helper()
-	select {
-	case <-p.handshake:
-		p.t.Fatal("relay answered a handshake it should have refused")
-	case <-p.done:
-	case <-time.After(5 * time.Second):
-		p.t.Fatal("timed out waiting for the relay to close the connection")
-	}
-}
-
 // awaitMessage waits until a received message satisfies match.
 func (p *rawPeer) awaitMessage(what string, match func(pp.Message) bool) {
 	p.t.Helper()
@@ -438,16 +426,20 @@ func TestPeerClassFollowsRemoteAddress(t *testing.T) {
 	}
 }
 
-// TestPublicPeerMayConnectOnlyForRegisteredHash checks the pre-registration gate for a peer outside
-// the master allowlist: an unregistered hash is refused and creates nothing, and a registered hash is
-// answered.
+// TestPublicPeerMayConnectOnlyForRegisteredHash checks that an unknown-hash handshake from a public peer
+// creates nothing and closes after the protocol handshake, while a registered hash stays connected.
 func TestPublicPeerMayConnectOnlyForRegisteredHash(t *testing.T) {
 	tt := newMemTorrent(t, 1)
 	f := newRelayFixture(t, tt, 1, nil)
 
 	unknown := testInfoHash(0x55)
 	refused := dialRawPeer(t, f.addr, testPublicIP, unknown, false)
-	refused.awaitClosed()
+	refused.awaitHandshake()
+	select {
+	case <-refused.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection for an unregistered hash stayed open")
+	}
 	if _, ok := f.client.Torrent(unknown); ok {
 		t.Fatal("handshake for an unregistered hash created a client torrent")
 	}

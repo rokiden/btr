@@ -606,11 +606,15 @@ func TestControlAPIOverRealListeners(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// Unknown-hash handshakes stay non-creating even though the control API is up.
+	// Unknown-hash handshakes stay non-creating even though the control API is up. The client answers the
+	// protocol handshake and then closes the connection for the unloaded hash.
 	peer := dialPlaintextHandshake(t, cfg.BitTorrentListenAddr, unknown)
 	got := make([]byte, handshakeLen)
-	if n, err := io.ReadFull(peer, got); err == nil {
-		t.Fatalf("read %d bytes for unknown hash, want connection closed", n)
+	if _, err := io.ReadFull(peer, got); err != nil {
+		t.Fatalf("read handshake response for unknown hash: %v", err)
+	}
+	if _, err := io.ReadFull(peer, make([]byte, 1)); err == nil {
+		t.Fatal("unknown-hash handshake left the connection open")
 	}
 	peer.Close()
 	if a.registry.Contains(unknown) {

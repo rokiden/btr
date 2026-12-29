@@ -11,7 +11,7 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 )
 
-// handshakeFixture runs the production client configuration behind knownHashListener, with a
+// handshakeFixture runs the production client configuration behind admissionListener, with a
 // registry that is the only creator of torrents.
 type handshakeFixture struct {
 	addr     string
@@ -55,7 +55,7 @@ func dialPlaintextHandshake(t *testing.T, addr string, infoHash metainfo.Hash) n
 	return peer
 }
 
-func TestRegisteredHashIsReplayedToClient(t *testing.T) {
+func TestRegisteredHashHandshakeReachesClient(t *testing.T) {
 	f := newHandshakeFixture(t)
 	infoHash := testInfoHash(0x11)
 	session, reg, err := f.registry.Register(infoHash, nil, testLeaseDuration)
@@ -86,10 +86,13 @@ func TestUnregisteredHashIsRejectedWithoutTorrent(t *testing.T) {
 	infoHash := testInfoHash(0x22)
 
 	peer := f.dialHandshake(t, infoHash)
-	// The listener closes the connection before anacrolix sees it, so no response arrives.
+	// anacrolix answers the protocol handshake, then rejects the unloaded hash and closes the connection.
 	got := make([]byte, handshakeLen)
-	if n, err := io.ReadFull(peer, got); err == nil {
-		t.Fatalf("read %d bytes from rejected handshake, want connection closed", n)
+	if _, err := io.ReadFull(peer, got); err != nil {
+		t.Fatalf("read handshake response for unregistered hash: %v", err)
+	}
+	if _, err := io.ReadFull(peer, make([]byte, 1)); err == nil {
+		t.Fatal("unregistered handshake left the connection open")
 	}
 
 	if _, ok := f.client.Torrent(infoHash); ok {
@@ -112,8 +115,11 @@ func TestDroppedHashIsRejectedAfterDrop(t *testing.T) {
 
 	peer := f.dialHandshake(t, infoHash)
 	got := make([]byte, handshakeLen)
-	if n, err := io.ReadFull(peer, got); err == nil {
-		t.Fatalf("read %d bytes from handshake for dropped hash, want connection closed", n)
+	if _, err := io.ReadFull(peer, got); err != nil {
+		t.Fatalf("read handshake response for dropped hash: %v", err)
+	}
+	if _, err := io.ReadFull(peer, make([]byte, 1)); err == nil {
+		t.Fatal("handshake for dropped hash left the connection open")
 	}
 	if _, ok := f.client.Torrent(infoHash); ok {
 		t.Fatal("handshake for dropped hash recreated the client torrent")
