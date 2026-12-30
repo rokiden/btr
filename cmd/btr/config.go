@@ -44,6 +44,10 @@ type Config struct {
 	// disableDHT keeps deterministic tests from contacting public DHT bootstrap nodes. It is
 	// unexported and has no flag; production configurations leave DHT enabled.
 	disableDHT bool
+	// disableAcceptRateLimiting keeps loopback tests from banning 127.0.0.0/24 when a readiness probe
+	// or an unregistered handshake closes. It is unexported and has no flag; production leaves the
+	// library accept rate limiter enabled.
+	disableAcceptRateLimiting bool
 }
 
 // DefaultConfig returns the default configuration. BitTorrentListenAddr, ControlAPIListenAddr, and

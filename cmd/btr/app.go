@@ -132,6 +132,9 @@ func startApp(cfg Config, dataRoot string) (*app, error) {
 	if cfg.disableDHT {
 		clientCfg.NoDHT = true
 	}
+	if cfg.disableAcceptRateLimiting {
+		clientCfg.DisableAcceptRateLimiting = true
+	}
 	if err := configureClientListen(clientCfg, cfg.BitTorrentListenAddr); err != nil {
 		return fail(fmt.Errorf("configure torrent client listen address: %w", err))
 	}

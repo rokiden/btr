@@ -46,6 +46,7 @@ func newIsolatedClientConfig(dataDir string, masters []*net.IPNet, clientDebug, 
 	cfg.DisableTCP = true
 	cfg.DialForPeerConns = false
 	cfg.ListenPacket = nil
+	cfg.DisableAcceptRateLimiting = true
 	return cfg
 }
 

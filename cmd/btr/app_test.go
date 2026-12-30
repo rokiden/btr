@@ -37,6 +37,7 @@ func testConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := DefaultConfig()
 	cfg.disableDHT = true
+	cfg.disableAcceptRateLimiting = true
 	cfg.DataDir = t.TempDir()
 	cfg.BitTorrentListenAddr = freeLoopbackAddr(t)
 	for {

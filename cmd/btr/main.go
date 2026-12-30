@@ -151,10 +151,7 @@ func newClientConfig(dataDir string, masters []*net.IPNet, clientDebug, wireDebu
 	cfg.DisableWebseeds = true
 	cfg.DisableWebtorrent = true
 	cfg.DisablePEX = false
-	// The admission listener already bounds pending handshakes by source class. Leave the library's
-	// /24-wide accept limiter disabled: one aborted or unregistered handshake would otherwise reject
-	// every incoming connection from that /24, including a master, for 15 minutes.
-	cfg.DisableAcceptRateLimiting = true
+	cfg.DisableAcceptRateLimiting = false
 	cfg.ListenPort = 0
 	cfg.PeerClassRules = peerClassRules(masters)
 	cfg.PeerClassPolicies = peerClassPolicies()

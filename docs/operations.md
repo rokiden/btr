@@ -72,7 +72,7 @@ Registration is the only way to create a torrent: the control API below, through
 
 A queued socket is bounded by a hold of `-handshake-timeout` plus one second. When anacrolix takes the socket with `Accept`, the timer restarts for the same length, so the library's own handshake deadline falls inside the hold. The slot is released when the library completes the BitTorrent handshake, when the connection closes, or when the hold expires. Expiry also closes the socket. Closing a handed-off connection also releases its slot.
 
-The library's own limit is 128 pending handshakes and 8 per IP; its source-IP accept rate limiter is disabled so one aborted or unregistered handshake cannot block an entire /24, including a master. For incoming TCP, the separate app pools keep silent public sockets from taking the master slots and keep swarm TCP handshakes from consuming the library's full pending limit. Incoming uTP goes directly to the library and does not use these app pools; uTP handshakes for unregistered hashes still cannot create sessions, but public uTP handshakes can consume the library's pending slots up to its limits. `-handshake-timeout` sets the library's handshake timeout.
+The library's own limit is 128 pending handshakes and 8 per IP. For incoming TCP, the separate app pools keep silent public sockets from taking the master slots and keep swarm TCP handshakes from consuming the library's full pending limit. Incoming uTP goes directly to the library and does not use these app pools; uTP handshakes for unregistered hashes still cannot create sessions, but public uTP handshakes can consume the library's pending slots up to its limits. `-handshake-timeout` sets the library's handshake timeout.
 
 ### Access control and firewalling
 
